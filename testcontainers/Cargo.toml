@@ -68,7 +68,7 @@ docker-compose = ["dep:docker-compose-types", "dep:uuid"]
 
 [dev-dependencies]
 anyhow = "1.0.86"
-pretty_env_logger = "0.5"
+pretty_env_logger = "0.6"
 reqwest = { version = "0.13.1", features = [
     "blocking",
 ], default-features = false }
