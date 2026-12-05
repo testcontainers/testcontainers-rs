@@ -361,6 +361,7 @@ impl<RI: Into<ContainerRequest<I>>, I: Image> ImageExt<I> for RI {
         }
     }
 
+    /// See [`ImageExt::with_network_and_aliases`].
     fn with_network_and_aliases(
         self,
         network: impl Into<String>,
