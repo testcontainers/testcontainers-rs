@@ -75,7 +75,8 @@ fn effective_network_aliases<I: Image>(container_req: &ContainerRequest<I>) -> V
 
 /// Returns whether Docker allows network aliases on this network mode.
 fn network_supports_aliases(network: &str) -> bool {
-    !matches!(network, "bridge" | "host" | "none") && !network.starts_with("container:")
+    !matches!(network, "bridge" | "default" | "host" | "none")
+        && !network.starts_with("container:")
 }
 
 /// Returns an error when network aliases are requested on an unsupported network mode.
@@ -1306,9 +1307,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn async_start_rejects_network_aliases_on_default() -> anyhow::Result<()> {
+        let err = GenericImage::new("testcontainers/helloworld", "1.3.0")
+            .with_network_and_aliases("default", ["alias"])
+            .start()
+            .await
+            .unwrap_err();
+
+        assert_network_aliases_not_supported(err);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn async_start_allows_hostname_on_bridge_without_network_aliases() -> anyhow::Result<()> {
         let _container = GenericImage::new("testcontainers/helloworld", "1.3.0")
             .with_network("bridge")
+            .with_hostname("my-hostname")
+            .start()
+            .await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn async_start_allows_hostname_on_default_without_network_aliases() -> anyhow::Result<()> {
+        let _container = GenericImage::new("testcontainers/helloworld", "1.3.0")
+            .with_network("default")
             .with_hostname("my-hostname")
             .start()
             .await?;
