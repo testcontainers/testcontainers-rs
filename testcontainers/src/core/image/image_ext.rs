@@ -87,7 +87,7 @@ pub trait ImageExt<I: Image> {
 
     /// Sets the network the container will be connected to and defines network aliases for the container.
     /// **Note**: Network aliases are only supported on user-defined bridge networks,
-    /// built-in docker networks: `bridge`, `host`, `none`, or `container` do not support aliases.
+    /// built-in docker networks: `bridge`, `default`, `host`, `none`, or `container` do not support aliases.
     fn with_network_and_aliases(
         self,
         network: impl Into<String>,
