@@ -1316,6 +1316,7 @@ mod tests {
         Ok(())
     }
 
+    /// Explicit aliases that match the hostname must still fail on unsupported networks.
     #[tokio::test]
     async fn async_start_rejects_hostname_matching_alias_on_bridge() -> anyhow::Result<()> {
         let err = GenericImage::new("testcontainers/helloworld", "1.3.0")
