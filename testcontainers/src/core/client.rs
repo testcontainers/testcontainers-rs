@@ -780,7 +780,6 @@ impl Client {
         network: Option<&str>,
         labels: &HashMap<String, String>,
     ) -> Result<Option<ContainerInfo>, ClientError> {
-        use bollard::models::ContainerSummaryStateEnum;
         let filters = [
             name.map(|value| ("name".to_string(), vec![value.to_string()])),
             network.map(|value| ("network".to_string(), vec![value.to_string()])),
@@ -816,18 +815,20 @@ impl Client {
             );
         }
 
-        Ok(containers
+        let Some(id) = containers
             .into_iter()
             // Use `max_by_key()` instead of `next()` to ensure we're
             // returning the id of most recently created container.
             .max_by_key(|container| container.created.unwrap_or(i64::MIN))
-            .and_then(|container| {
-                container.id.map(|id| {
-                    let is_running =
-                        matches!(container.state, Some(ContainerSummaryStateEnum::RUNNING));
-                    ContainerInfo { id, is_running }
-                })
-            }))
+            .and_then(|container| container.id)
+        else {
+            return Ok(None);
+        };
+
+        // Docker's list snapshot can still say "running" after stop has completed.
+        // Inspect the selected container so reuse does not skip its restart.
+        let is_running = self.container_is_running(&id).await?;
+        Ok(Some(ContainerInfo { id, is_running }))
     }
 }
 
@@ -886,6 +887,78 @@ mod tests {
     use bollard::query_parameters::RemoveImageOptions;
 
     use super::*;
+
+    #[cfg(feature = "reusable-containers")]
+    #[tokio::test]
+    async fn test_get_container_inspects_current_state() -> anyhow::Result<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        // Docker's container list can lag behind inspect after a state change.
+        for (listed_state, running) in [("running", false), ("exited", true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let server = tokio::spawn(async move {
+                let responses = [
+                    (
+                        "/containers/json",
+                        format!(r#"[{{"Id":"reusable","State":"{listed_state}"}}]"#),
+                    ),
+                    (
+                        "/containers/reusable/json",
+                        format!(r#"{{"State":{{"Running":{running}}}}}"#),
+                    ),
+                ];
+                for (path, body) in responses {
+                    let (stream, _) = listener.accept().await?;
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await?;
+                    let target = line.split_whitespace().nth(1).expect("request target");
+                    assert!(target
+                        .split('?')
+                        .next()
+                        .expect("request path")
+                        .ends_with(path));
+                    loop {
+                        line.clear();
+                        anyhow::ensure!(
+                            stream.read_line(&mut line).await? != 0,
+                            "request headers are incomplete"
+                        );
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.get_mut().write_all(response.as_bytes()).await?;
+                }
+                anyhow::Ok(())
+            });
+            let client = Client {
+                config: env::Config::default(),
+                bollard: Docker::connect_with_http(
+                    &format!("http://{address}"),
+                    5,
+                    bollard::API_DEFAULT_VERSION,
+                )?,
+            };
+
+            let container = client
+                .get_container(Some("reusable"), None, &HashMap::new())
+                .await?
+                .expect("container is found");
+            assert_eq!(container.id, "reusable");
+            assert_eq!(container.is_running, running);
+            tokio::time::timeout(std::time::Duration::from_secs(5), server).await???;
+        }
+        Ok(())
+    }
 
     #[derive(Debug)]
     struct OsEnvWithPlatformLinuxAmd64;
