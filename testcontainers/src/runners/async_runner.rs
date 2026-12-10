@@ -64,15 +64,20 @@ impl Drop for CreatedContainerGuard {
         async_drop::async_drop(async move {
             log::trace!("Container {id} was not started, cleaning up");
             match command {
-                env::Command::Remove => {
-                    if let Err(e) = client.rm(&id).await {
+                env::Command::Remove => match client.rm(&id).await {
+                    // a container that is still there stays registered, so that the watchdog
+                    // can still remove it on a termination signal
+                    Ok(()) => {
+                        #[cfg(feature = "watchdog")]
+                        crate::watchdog::unregister(&id);
+                    }
+                    Err(e) => {
                         log::error!("Failed to remove container that was not started: {e}");
                     }
-                }
+                },
+                // a kept container was never registered with the watchdog
                 env::Command::Keep => {}
             }
-            #[cfg(feature = "watchdog")]
-            crate::watchdog::unregister(&id);
         });
     }
 }
@@ -1132,6 +1137,10 @@ mod tests {
     #[tokio::test]
     async fn async_start_should_remove_container_on_startup_timeout() -> anyhow::Result<()> {
         let client = Client::lazy_client().await?;
+        // with `TESTCONTAINERS_COMMAND=keep`, the container is meant to stay
+        if client.config.command() != env::Command::Remove {
+            return Ok(());
+        }
         let test_name = format!("startup-timeout-{}", std::process::id());
 
         let result = GenericImage::new("testcontainers/helloworld", "1.3.0")
@@ -1170,6 +1179,10 @@ mod tests {
     #[tokio::test]
     async fn async_start_should_remove_container_that_fails_to_start() -> anyhow::Result<()> {
         let client = Client::lazy_client().await?;
+        // with `TESTCONTAINERS_COMMAND=keep`, the container is meant to stay
+        if client.config.command() != env::Command::Remove {
+            return Ok(());
+        }
         let test_name = format!("failed-start-{}", std::process::id());
 
         let result = GenericImage::new("testcontainers/helloworld", "1.3.0")
