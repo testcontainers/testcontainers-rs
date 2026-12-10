@@ -941,7 +941,7 @@ mod tests {
                 anyhow::Ok(())
             });
             let client = Client {
-                config: env::Config::load::<env::Os>().await?,
+                config: env::Config::default(),
                 bollard: Docker::connect_with_http(
                     &format!("http://{address}"),
                     5,
