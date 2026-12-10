@@ -1209,6 +1209,50 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn async_start_should_remove_container_on_startup_timeout_while_waiting_until_ready(
+    ) -> anyhow::Result<()> {
+        let client = Client::lazy_client().await?;
+        // with `TESTCONTAINERS_COMMAND=keep`, the container is meant to stay
+        if client.config.command() != env::Command::Remove {
+            return Ok(());
+        }
+        let test_name = format!("ready-timeout-{}", std::process::id());
+
+        let result = GenericImage::new("testcontainers/helloworld", "1.3.0")
+            // never becomes ready, so the timeout expires while the container is already started
+            .with_wait_for(WaitFor::message_on_stdout("this message is never printed"))
+            .with_label("test-name", &test_name)
+            .with_startup_timeout(Duration::from_secs(3))
+            .start()
+            .await;
+
+        // remove what was left behind first, so that a failing test does not leak it
+        let leftovers = client
+            .list_containers_by_label("test-name", &test_name)
+            .await?;
+        for container in &leftovers {
+            client
+                .rm(container.id.as_deref().unwrap_or_default())
+                .await?;
+        }
+
+        assert!(
+            matches!(
+                result,
+                Err(crate::TestcontainersError::WaitContainer(
+                    WaitContainerError::StartupTimeout
+                ))
+            ),
+            "start must time out"
+        );
+        assert!(
+            leftovers.is_empty(),
+            "containers left behind: {leftovers:?}"
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "reusable-containers")]
     #[tokio::test]
     async fn async_start_should_reuse_stopped_container() -> anyhow::Result<()> {
