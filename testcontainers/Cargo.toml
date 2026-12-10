@@ -31,7 +31,7 @@ log = "0.4"
 memchr = "2.7.2"
 parse-display = "0.11.0"
 pin-project-lite = "0.2.14"
-russh = { version = "0.63.3", default-features = false, optional = true }
+russh = { version = "0.65.0", default-features = false, optional = true }
 reqwest = { version = "0.13.1", features = [
     "json",
     "charset",
@@ -70,7 +70,7 @@ docker-compose = ["dep:docker-compose-types", "dep:uuid"]
 
 [dev-dependencies]
 anyhow = "1.0.86"
-pretty_env_logger = "0.5"
+pretty_env_logger = "0.6"
 reqwest = { version = "0.13.1", features = [
     "blocking",
 ], default-features = false }
