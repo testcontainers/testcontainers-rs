@@ -44,8 +44,8 @@ serde_with = "3.7.0"
 thiserror = "2.0.3"
 tokio = { version = "1", features = ["macros", "fs", "rt-multi-thread", "process"] }
 tokio-stream = "0.1.15"
-astral-tokio-tar = "0.7.0"
-tokio-util = { version = "0.7.10", features = ["io"] }
+tar = { version = "0.4.46", default-features = false }
+tokio-util = { version = "0.7.10", features = ["io", "io-util"] }
 ferroid = { version = "3", features = ["ulid", "thread-rng", "base32"] }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1.8.0", features = ["v4"], optional = true }

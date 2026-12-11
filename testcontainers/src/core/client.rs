@@ -1,4 +1,11 @@
-use std::{collections::HashMap, io, str::FromStr, sync::Arc};
+use std::{
+    collections::HashMap,
+    io::{self, Read},
+    pin::Pin,
+    str::FromStr,
+    sync::Arc,
+    task::{ready, Context, Poll},
+};
 
 use bollard::{
     auth::DockerCredentials,
@@ -21,13 +28,13 @@ use bollard::{
     Docker,
 };
 use ferroid::{base32::Base32Ext, id::ULID};
-use futures::{pin_mut, StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt};
+use tar::{Archive as TarArchive, EntryType};
 use tokio::{
-    io::AsyncRead,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf, Take},
     sync::{Mutex, OnceCell},
 };
-use tokio_tar::{Archive as AsyncTarArchive, EntryType};
-use tokio_util::io::StreamReader;
+use tokio_util::io::{StreamReader, SyncIoBridge};
 use url::Url;
 
 use crate::core::{
@@ -490,34 +497,135 @@ impl Client {
             .map_err(ClientError::CopyFromContainerError)
     }
 
+    /// Streams the first regular file into `target`. A bounded pipe feeds the synchronous
+    /// parser without retaining skipped payloads or replaying metadata. Dropping this future
+    /// closes the pipe, waking the parser even if the original reader never yields again.
     async fn extract_file_entry<R, T>(
-        reader: R,
+        mut reader: R,
         target: T,
     ) -> Result<T::Output, CopyFromContainerError>
     where
         R: AsyncRead + Unpin,
         T: CopyFileFromContainer,
     {
-        let mut archive = AsyncTarArchive::new(reader);
-        let entries = archive.entries().map_err(CopyFromContainerError::Io)?;
+        const READ_CHUNK: usize = 8 * 1024;
+        let (header_reader, mut header_writer) = tokio::io::duplex(READ_CHUNK);
+        let mut parser = tokio::task::spawn_blocking(move || {
+            let mut source = EofReader {
+                inner: SyncIoBridge::new(header_reader),
+                reached_eof: false,
+            };
+            let result = Self::scan_entries(&mut source);
+            let reached_eof = source.reached_eof;
+            (
+                result.map(|size| (source.inner.into_inner(), size)),
+                reached_eof,
+            )
+        });
+        let mut buffer = [0; READ_CHUNK];
+        let mut pending = 0..0;
+        let mut source_error = None;
+        let parsed = loop {
+            let mut pipe_closed = false;
+            let feed = async {
+                if pending.is_empty() {
+                    let count = match reader.read(&mut buffer).await {
+                        Ok(count) => count,
+                        Err(error) => {
+                            source_error = Some(error);
+                            header_writer.shutdown().await?;
+                            return Ok::<_, io::Error>(false);
+                        }
+                    };
+                    pending = 0..count;
+                    if count == 0 {
+                        header_writer.shutdown().await?;
+                        return Ok::<_, io::Error>(false);
+                    }
+                }
+                let count = header_writer
+                    .write(&buffer[pending.clone()])
+                    .await
+                    .inspect_err(|_| {
+                        pipe_closed = true;
+                    })?;
+                if count == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "tar header pipe closed",
+                    ));
+                }
+                pending.start += count;
+                Ok(true)
+            };
+            tokio::select! {
+                biased;
+                result = &mut parser => {
+                    break result.map_err(|error| CopyFromContainerError::Io(io::Error::other(error)))?;
+                }
+                result = feed => {
+                    if pipe_closed {
+                        // The parser can reject an entry before its JoinHandle wakes us.
+                        // Preserve that error rather than replacing it with BrokenPipe.
+                        drop(header_writer);
+                        return match parser.await {
+                            Ok((Err(error), _)) => Err(error),
+                            Ok((Ok(_), _)) => Err(CopyFromContainerError::Io(io::Error::other("tar parser closed its input unexpectedly"))),
+                            Err(error) => Err(CopyFromContainerError::Io(io::Error::other(error))),
+                        };
+                    }
+                    if !result.map_err(CopyFromContainerError::Io)? {
+                        break parser.await.map_err(|error| CopyFromContainerError::Io(io::Error::other(error)))?;
+                    }
+                }
+            }
+        };
+        drop(header_writer);
+        let (parsed, reached_eof) = parsed;
+        let (header_reader, size) = match parsed {
+            Ok(located) => located,
+            Err(error) => {
+                if reached_eof {
+                    if let Some(error) = source_error {
+                        return Err(CopyFromContainerError::Io(error));
+                    }
+                }
+                return Err(error);
+            }
+        };
 
-        pin_mut!(entries);
-
-        while let Some(entry) = entries
-            .try_next()
+        // The pipe may contain read-ahead bytes, followed by an unsent part of the last
+        // chunk. Preserve both before continuing directly from the original reader.
+        let buffered = io::Cursor::new(buffer[pending].to_vec());
+        // Deliver an observed failure only if the selected payload reaches beyond the
+        // buffered bytes. Never poll the failed source again, even if a target retries.
+        let remaining_limit = if source_error.is_some() { 0 } else { u64::MAX };
+        let deferred_error = StreamReader::new(futures::stream::iter(
+            source_error.map(Err::<bytes::Bytes, _>),
+        ));
+        let payload = header_reader
+            .chain(buffered)
+            .chain(deferred_error)
+            .chain(reader.take(remaining_limit));
+        target
+            .copy_from_reader(ExactSizeReader::new(payload, size))
             .await
-            .map_err(CopyFromContainerError::Io)?
-        {
+    }
+
+    /// Reads tar headers up to the first regular file, leaving its payload unread,
+    /// and returns its size. Skipped file payloads are discarded incrementally.
+    fn scan_entries(source: impl Read) -> Result<u64, CopyFromContainerError> {
+        let mut archive = TarArchive::new(source);
+        for entry in archive.entries().map_err(CopyFromContainerError::Io)? {
+            let entry = entry.map_err(CopyFromContainerError::Io)?;
             match entry.header().entry_type() {
                 EntryType::GNULongName
                 | EntryType::GNULongLink
                 | EntryType::XGlobalHeader
                 | EntryType::XHeader
-                | EntryType::GNUSparse => continue, // skip metadata entries
+                | EntryType::GNUSparse => continue, // skip extension entries and sparse files
                 EntryType::Directory => return Err(CopyFromContainerError::IsDirectory),
-                EntryType::Regular | EntryType::Continuous => {
-                    return target.copy_from_reader(entry).await
-                }
+                EntryType::Regular | EntryType::Continuous => return Ok(entry.size()),
                 et => return Err(CopyFromContainerError::UnsupportedEntry(et)),
             }
         }
@@ -910,6 +1018,54 @@ where
 /// an image descriptor has no explicit registry prefix (e.g. `postgres:16`).
 const DOCKER_HUB_REGISTRY: &str = "index.docker.io";
 
+/// Records whether the parser actually needed bytes beyond the closed header pipe.
+struct EofReader<R> {
+    inner: R,
+    reached_eof: bool,
+}
+
+impl<R: Read> Read for EofReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        if count == 0 && !buffer.is_empty() {
+            self.reached_eof = true;
+        }
+        Ok(count)
+    }
+}
+
+/// Yields exactly `size` bytes of `inner`, failing with `UnexpectedEof` if it ends sooner.
+struct ExactSizeReader<R> {
+    inner: Take<R>,
+}
+
+impl<R: AsyncRead + Unpin> ExactSizeReader<R> {
+    fn new(inner: R, size: u64) -> Self {
+        Self {
+            inner: inner.take(size),
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ExactSizeReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let filled = buf.filled().len();
+        ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+        if buf.filled().len() == filled && buf.remaining() > 0 && this.inner.limit() > 0 {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "tar entry payload ended before its declared size",
+            )));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
 /// Extracts the registry server from a Docker image descriptor.
 ///
 /// Docker image descriptors follow the pattern `[registry/][namespace/]name[:tag]`.
@@ -928,6 +1084,7 @@ fn resolve_registry(descriptor: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use bollard::query_parameters::RemoveImageOptions;
+    use tokio::io::AsyncWriteExt;
 
     use super::*;
 
@@ -1118,5 +1275,298 @@ mod tests {
             DOCKER_HUB_REGISTRY
         );
         assert_eq!(resolve_registry("ghcr.io/org/img@sha256:abcdef"), "ghcr.io");
+    }
+
+    #[test]
+    fn extract_file_entry_defers_errors_after_buffered_bytes() {
+        struct FailingReader {
+            prefix: io::Cursor<Vec<u8>>,
+            release_parser: Option<std::sync::mpsc::Sender<()>>,
+            failed: bool,
+        }
+        impl AsyncRead for FailingReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let start = self.prefix.position() as usize;
+                let count = (self.prefix.get_ref().len() - start).min(buf.remaining());
+                if count != 0 {
+                    buf.put_slice(&self.prefix.get_ref()[start..start + count]);
+                    self.prefix.set_position((start + count) as u64);
+                    return Poll::Ready(Ok(()));
+                }
+                assert!(!self.failed, "failed source must not be polled again");
+                self.failed = true;
+                self.release_parser.take().unwrap().send(()).unwrap();
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "source reset",
+                )))
+            }
+        }
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_data(
+                &mut ustar_header(EntryType::Regular, 7),
+                "file.txt",
+                &b"payload"[..],
+            )
+            .unwrap();
+        let archive = builder.into_inner().unwrap();
+        for prefix_len in [519, 515, 100] {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            // Delay the parser until the source has returned its error, making the race deterministic.
+            let blocker = runtime.spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            started_rx.recv().unwrap();
+            let reader = FailingReader {
+                prefix: io::Cursor::new(archive[..prefix_len].to_vec()),
+                release_parser: Some(release_tx),
+                failed: false,
+            };
+            let result = runtime.block_on(Client::extract_file_entry(reader, Vec::new()));
+            runtime.block_on(blocker).unwrap();
+            if prefix_len == 519 {
+                assert_eq!(result.unwrap(), b"payload");
+            } else {
+                assert!(
+                    matches!(result, Err(CopyFromContainerError::Io(error)) if error.kind() == io::ErrorKind::ConnectionReset)
+                );
+            }
+        }
+    }
+
+    fn ustar_header(entry_type: EntryType, size: usize) -> tar::Header {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(entry_type);
+        header.set_size(u64::try_from(size).unwrap());
+        header.set_mode(0o644);
+        header
+    }
+
+    #[tokio::test]
+    async fn extract_file_entry_skips_sparse_payload_with_bounded_buffer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct ObservedReader {
+            data: std::io::Cursor<Vec<u8>>,
+            max_capacity: Arc<AtomicUsize>,
+        }
+        impl AsyncRead for ObservedReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.max_capacity
+                    .fetch_max(buf.remaining(), Ordering::Relaxed);
+                let start = self.data.position() as usize;
+                let len = (self.data.get_ref().len() - start)
+                    .min(buf.remaining())
+                    .min(4096);
+                buf.put_slice(&self.data.get_ref()[start..start + len]);
+                self.data.set_position((start + len) as u64);
+                Poll::Ready(Ok(()))
+            }
+        }
+        let payload = vec![42; 2 * 1024 * 1024];
+        let mut sparse = tar::Header::new_gnu();
+        sparse.set_entry_type(EntryType::GNUSparse);
+        sparse.set_size(payload.len() as u64);
+        sparse.set_mode(0o644);
+        let gnu = sparse.as_gnu_mut().unwrap();
+        gnu.set_real_size(payload.len() as u64);
+        gnu.sparse[0].set_offset(0);
+        gnu.sparse[0].set_length(payload.len() as u64);
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_data(&mut sparse, "sparse.bin", payload.as_slice())
+            .unwrap();
+        builder
+            .append_data(
+                &mut ustar_header(EntryType::Regular, 7),
+                "file.txt",
+                &b"payload"[..],
+            )
+            .unwrap();
+        let data = builder.into_inner().unwrap();
+
+        let max_capacity = Arc::new(AtomicUsize::new(0));
+        let reader = ObservedReader {
+            data: std::io::Cursor::new(data),
+            max_capacity: max_capacity.clone(),
+        };
+        let copied = Client::extract_file_entry(reader, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(copied, b"payload");
+        let maximum = max_capacity.load(Ordering::Relaxed);
+        assert!(
+            maximum <= 64 * 1024,
+            "buffer grew with skipped sparse payload: {maximum}"
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_file_entry_returns_before_archive_eof() {
+        let payload = b"payload";
+        let pax_path = format!("pax/{}/result.txt", vec!["d".repeat(100); 30].join("/"));
+        let archive = archive_with_pax_header(&pax_path, payload);
+        let mut parsed = TarArchive::new(std::io::Cursor::new(&archive));
+        let mut entries = parsed.entries().unwrap();
+        let entry = entries.next().unwrap().unwrap();
+        let payload_end = usize::try_from(entry.raw_file_position() + entry.size()).unwrap();
+        let prefix = archive[..payload_end].to_vec();
+        let (reader, mut writer) = tokio::io::duplex(97);
+        let feeder = tokio::spawn(async move {
+            writer.write_all(&prefix).await.unwrap();
+            writer // Keep the archive stream open after the complete first file.
+        });
+
+        let copied = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            Client::extract_file_entry(reader, Vec::new()),
+        )
+        .await;
+        let _writer = feeder.await.unwrap();
+        assert_eq!(
+            copied
+                .expect("complete first file must not wait for more archive bytes")
+                .unwrap(),
+            payload
+        );
+    }
+
+    /// Encodes one PAX record, whose leading decimal length counts the whole record itself.
+    fn pax_record(key: &str, value: &str) -> Vec<u8> {
+        let body = format!(" {key}={value}\n");
+        let mut len = body.len();
+        while len.to_string().len() + body.len() != len {
+            len = len.to_string().len() + body.len();
+        }
+        format!("{len}{body}").into_bytes()
+    }
+
+    /// Builds a tar holding a PAX header naming `pax_path`, `payload` as `result.txt`, then
+    /// `next.txt`.
+    fn archive_with_pax_header(pax_path: &str, payload: &[u8]) -> Vec<u8> {
+        let pax_records = pax_record("path", pax_path);
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_data(
+                &mut ustar_header(EntryType::XHeader, pax_records.len()),
+                "PaxHeaders/result.txt",
+                pax_records.as_slice(),
+            )
+            .unwrap();
+        builder
+            .append_data(
+                &mut ustar_header(EntryType::Regular, payload.len()),
+                "result.txt",
+                payload,
+            )
+            .unwrap();
+        builder
+            .append_data(
+                &mut ustar_header(EntryType::Regular, 5),
+                "next.txt",
+                &b"other"[..],
+            )
+            .unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    #[tokio::test]
+    async fn extract_file_entry_streams_only_the_payload_after_a_long_pax_header() {
+        let payload: Vec<u8> = (0..20_000u32)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let pax_path = format!("pax/{}/result.txt", "d".repeat(50_000));
+        let archive = archive_with_pax_header(&pax_path, &payload);
+        let (reader, mut writer) = tokio::io::duplex(100);
+        let feeder = tokio::spawn(async move {
+            // The reader stops at the end of `result.txt`, so the rest may hit a closed pipe.
+            let _ = writer.write_all(&archive).await;
+        });
+
+        let copied = Client::extract_file_entry(reader, Vec::new())
+            .await
+            .unwrap();
+        feeder.await.unwrap();
+
+        assert_eq!(copied, payload);
+    }
+
+    #[tokio::test]
+    async fn extract_file_entry_rejects_a_truncated_payload() {
+        let mut archive = archive_with_pax_header("pax/result.txt", b"payload");
+        archive.truncate(3 * 512 + 3);
+
+        let err = Client::extract_file_entry(std::io::Cursor::new(archive), Vec::new())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            &err,
+            CopyFromContainerError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[tokio::test]
+    async fn extract_file_entry_releases_the_reader_when_cancelled() {
+        let (reader, mut writer) = tokio::io::duplex(1024);
+
+        tokio::select! {
+            biased;
+            _ = Client::extract_file_entry(reader, Vec::new()) => {
+                panic!("extraction finished without any archive bytes");
+            }
+            () = std::future::ready(()) => {}
+        }
+
+        let err = writer.write_all(b"late").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn extract_file_entry_rejects_a_symlink() {
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_link(
+                &mut ustar_header(EntryType::Symlink, 0),
+                "link",
+                "result.txt",
+            )
+            .unwrap();
+        let archive = std::io::Cursor::new(builder.into_inner().unwrap());
+
+        let err = Client::extract_file_entry(archive, Vec::new())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            CopyFromContainerError::UnsupportedEntry(EntryType::Symlink)
+        ));
+    }
+
+    #[tokio::test]
+    async fn extract_file_entry_rejects_an_archive_without_entries() {
+        let archive = std::io::Cursor::new(tar::Builder::new(Vec::new()).into_inner().unwrap());
+
+        let err = Client::extract_file_entry(archive, Vec::new())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, CopyFromContainerError::EmptyArchive));
     }
 }
