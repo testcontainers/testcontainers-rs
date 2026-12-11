@@ -145,4 +145,4 @@ The closure transforms the same module type. Request overrides continue to take
 precedence over any defaults changed by the closure.
 
 For compatibility details and before/after examples, see the
-[image-selection migration guide](../migration/image_selection.md).
+[release migration guide](../migration/0.28-to-next.md).
