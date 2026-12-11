@@ -79,7 +79,7 @@ use testcontainers::{GenericImage, ImageExt, core::ImageSelection};
 
 let request = GenericImage::new("redis", "7.4").with_digest("sha256:example");
 let reference = request.image_reference();
-assert_eq!(reference.repository(), "redis");
+assert_eq!(reference.name(), "redis");
 assert_eq!(reference.selection(), &ImageSelection::Digest("sha256:example".into()));
 assert_eq!(request.descriptor(), "redis@sha256:example");
 ```

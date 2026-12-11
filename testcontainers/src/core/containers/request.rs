@@ -183,7 +183,7 @@ impl<I: Image> ContainerRequest<I> {
 
     /// Resolves module defaults and request overrides into a complete image reference.
     ///
-    /// Use this to inspect the effective repository and selection. `image()` exposes
+    /// Use this to inspect the effective image name and selection. `image()` exposes
     /// the underlying module, whose defaults may differ from request overrides.
     pub fn image_reference(&self) -> ImageReference {
         ImageReference::new(

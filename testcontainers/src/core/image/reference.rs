@@ -3,11 +3,11 @@ use std::fmt;
 /// Selects image content by tag, digest, or a tag annotated with a digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageSelection {
-    /// A mutable tag, formatted as `repository:tag`.
+    /// A mutable tag, formatted as `name:tag`.
     Tag(String),
-    /// A digest including its algorithm, formatted as `repository@digest`.
+    /// A digest including its algorithm, formatted as `name@digest`.
     Digest(String),
-    /// A descriptive tag and authoritative digest, formatted as `repository:tag@digest`.
+    /// A descriptive tag and authoritative digest, formatted as `name:tag@digest`.
     TagAndDigest { tag: String, digest: String },
 }
 
@@ -26,29 +26,30 @@ impl ImageSelection {
     }
 }
 
-/// A repository (including an optional registry) and its content selection.
+/// An image name and its content selection. The name may include a registry,
+/// port, and namespace, but excludes tag and digest.
 ///
 /// This is a structural representation, not a validated reference. Construction
 /// and formatting do not contact a registry or validate Docker reference syntax.
 /// Docker reports invalid references when the request is pulled or created.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageReference {
-    repository: String,
+    name: String,
     selection: ImageSelection,
 }
 
 impl ImageReference {
-    /// Combines a repository and selection without normalization or validation.
-    pub fn new(repository: impl Into<String>, selection: ImageSelection) -> Self {
+    /// Combines a name and selection without normalization or validation.
+    pub fn new(name: impl Into<String>, selection: ImageSelection) -> Self {
         Self {
-            repository: repository.into(),
+            name: name.into(),
             selection,
         }
     }
 
-    /// Repository path, including any explicit registry and port.
-    pub fn repository(&self) -> &str {
-        &self.repository
+    /// Image name, including any explicit registry, port, and namespace.
+    pub fn name(&self) -> &str {
+        &self.name
     }
     /// The complete content selection.
     pub fn selection(&self) -> &ImageSelection {
@@ -59,10 +60,10 @@ impl ImageReference {
 impl fmt::Display for ImageReference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.selection {
-            ImageSelection::Tag(tag) => write!(f, "{}:{tag}", self.repository),
-            ImageSelection::Digest(digest) => write!(f, "{}@{digest}", self.repository),
+            ImageSelection::Tag(tag) => write!(f, "{}:{tag}", self.name),
+            ImageSelection::Digest(digest) => write!(f, "{}@{digest}", self.name),
             ImageSelection::TagAndDigest { tag, digest } => {
-                write!(f, "{}:{tag}@{digest}", self.repository)
+                write!(f, "{}:{tag}@{digest}", self.name)
             }
         }
     }
