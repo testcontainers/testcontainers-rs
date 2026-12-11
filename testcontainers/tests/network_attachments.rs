@@ -275,3 +275,53 @@ async fn legacy_modes_do_not_create_named_networks() -> anyhow::Result<()> {
     original.rm().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn host_config_modifier_can_override_the_primary_network() -> anyhow::Result<()> {
+    let original = network_name("modifier-original");
+    let replacement = network_name("modifier-replacement");
+    let docker = docker_client_instance().await?;
+    // The low-level modifier does not manage networks: its target must exist.
+    let owner = sleeper().with_network(&replacement).start().await?;
+    let replacement_for_modifier = replacement.clone();
+    let overridden = sleeper()
+        .with_network((&original, ["original-alias"]))
+        .with_host_config_modifier(move |host| {
+            host.network_mode = Some(replacement_for_modifier.clone());
+        })
+        .start()
+        .await?;
+    let inspected = docker
+        .inspect_container(
+            overridden.id(),
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        )
+        .await?;
+    let endpoints = inspected.network_settings.unwrap().networks.unwrap();
+    assert!(endpoints.contains_key(&replacement));
+    assert!(!endpoints.contains_key(&original));
+    overridden.rm().await?;
+
+    let unchanged = sleeper()
+        .with_network((&original, ["retained-alias"]))
+        .with_host_config_modifier(|host| host.memory = Some(64 * 1024 * 1024))
+        .start()
+        .await?;
+    let inspected = docker
+        .inspect_container(
+            unchanged.id(),
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        )
+        .await?;
+    assert!(
+        inspected.network_settings.unwrap().networks.unwrap()[&original]
+            .aliases
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|alias| alias == "retained-alias")
+    );
+    unchanged.rm().await?;
+    owner.rm().await?;
+    Ok(())
+}

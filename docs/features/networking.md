@@ -55,6 +55,10 @@ aliases. `none` disables networking. Invalid combinations fail before Docker
 startup. `with_hostname` does not implicitly add network aliases. Alias support
 for other network drivers is ultimately determined by Docker.
 
+If `with_host_config_modifier` overrides the primary `network_mode`, Docker uses
+that mode instead. Aliases from the replaced attachment are not transferred to
+it. A named network selected by this low-level override must already exist.
+
 ### Creation and cleanup
 
 Building a request does not contact Docker. At startup, named networks are created

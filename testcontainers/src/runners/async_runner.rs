@@ -397,6 +397,17 @@ where
             });
         }
 
+        // An explicit endpoint takes precedence over network_mode in Docker.
+        // Let an overridden mode select its own endpoint instead of retaining the old one.
+        if config
+            .host_config
+            .as_ref()
+            .and_then(|host| host.network_mode.as_deref())
+            != container_req.network()
+        {
+            config.networking_config = None;
+        }
+
         let cmd: Vec<_> = container_req.cmd().map(|v| v.to_string()).collect();
         if !cmd.is_empty() {
             config.cmd = Some(cmd);
