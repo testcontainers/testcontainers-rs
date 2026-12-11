@@ -9,7 +9,7 @@ use crate::{
         copy::{CopyDataSource, CopyTargetOptions, CopyToContainer},
         healthcheck::Healthcheck,
         logs::consumer::LogConsumer,
-        CgroupnsMode, ContainerPort, Host, Mount, PortMapping, WaitFor,
+        CgroupnsMode, ContainerPort, Host, ImageSelection, Mount, PortMapping, WaitFor,
     },
     ContainerRequest, Image,
 };
@@ -56,14 +56,35 @@ pub trait ImageExt<I: Image> {
     fn with_cmd(self, cmd: impl IntoIterator<Item = impl Into<String>>) -> ContainerRequest<I>;
 
     /// Overrides the fully qualified image name (consists of `{domain}/{owner}/{image}`).
-    /// Can be used to specify a custom registry or owner.
+    /// Can be used to specify a custom registry or owner. The current selection,
+    /// including any digest, is preserved.
     fn with_name(self, name: impl Into<String>) -> ContainerRequest<I>;
 
-    /// Overrides the image tag.
+    /// Replaces the entire image selection with a tag, clearing any previous digest.
+    ///
+    /// Legacy `tag@digest` strings select both a tag and digest. The last call to
+    /// `with_tag`, `with_digest`, or `with_tag_and_digest` wins.
     ///
     /// There is no guarantee that the specified tag for an image would result in a
     /// running container. Users of this API are advised to use this at their own risk.
     fn with_tag(self, tag: impl Into<String>) -> ContainerRequest<I>;
+
+    /// Selects immutable image content without requiring a tag.
+    ///
+    /// Replaces any previous tag and digest, including module defaults. Include
+    /// the algorithm prefix, for example `sha256:...`. Docker validates the value.
+    /// Use [`ImageExt::with_tag_and_digest`] to retain a descriptive tag.
+    fn with_digest(self, digest: impl Into<String>) -> ContainerRequest<I>;
+
+    /// Selects immutable content while retaining a descriptive tag.
+    ///
+    /// Replaces the entire selection. The digest (including its algorithm prefix)
+    /// selects content; the tag is descriptive and does not override the digest.
+    fn with_tag_and_digest(
+        self,
+        tag: impl Into<String>,
+        digest: impl Into<String>,
+    ) -> ContainerRequest<I>;
 
     /// Sets the container name.
     fn with_container_name(self, name: impl Into<String>) -> ContainerRequest<I>;
@@ -320,8 +341,29 @@ impl<RI: Into<ContainerRequest<I>>, I: Image> ImageExt<I> for RI {
     fn with_tag(self, tag: impl Into<String>) -> ContainerRequest<I> {
         let container_req = self.into();
         ContainerRequest {
-            image_tag: Some(tag.into()),
+            image_selection: Some(ImageSelection::from_tag(tag)),
             ..container_req
+        }
+    }
+
+    fn with_digest(self, digest: impl Into<String>) -> ContainerRequest<I> {
+        ContainerRequest {
+            image_selection: Some(ImageSelection::Digest(digest.into())),
+            ..self.into()
+        }
+    }
+
+    fn with_tag_and_digest(
+        self,
+        tag: impl Into<String>,
+        digest: impl Into<String>,
+    ) -> ContainerRequest<I> {
+        ContainerRequest {
+            image_selection: Some(ImageSelection::TagAndDigest {
+                tag: tag.into(),
+                digest: digest.into(),
+            }),
+            ..self.into()
         }
     }
 

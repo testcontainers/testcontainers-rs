@@ -17,6 +17,9 @@ use crate::{
     ContainerAsync, TestcontainersError,
 };
 
+mod reference;
+pub use reference::{ImageReference, ImageSelection, ParseImageReferenceError};
+
 mod exec;
 mod image_ext;
 
@@ -32,13 +35,23 @@ pub trait Image
 where
     Self: Sized + Sync + Send,
 {
-    /// The name of the docker image to pull from the Docker Hub registry.
+    /// Repository of the image, including any explicit registry and port.
     fn name(&self) -> &str;
 
-    /// Implementations are encouraged to include a tag that will not change (i.e. NOT latest)
-    /// in order to prevent test code from randomly breaking because the underlying docker
-    /// suddenly changed.
-    fn tag(&self) -> &str;
+    /// Default image content selection. Every image must explicitly choose a tag,
+    /// digest, or tag+digest; requests can replace this entire selection.
+    ///
+    /// There is no implicit `latest` selection:
+    ///
+    /// ```compile_fail,E0046
+    /// use testcontainers::{Image, core::WaitFor};
+    /// struct MissingSelection;
+    /// impl Image for MissingSelection {
+    ///     fn name(&self) -> &str { "redis" }
+    ///     fn ready_conditions(&self) -> Vec<WaitFor> { vec![] }
+    /// }
+    /// ```
+    fn image_selection(&self) -> ImageSelection;
 
     /// Returns a list of conditions that need to be met before a started container is considered ready.
     ///

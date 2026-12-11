@@ -14,7 +14,8 @@ use bollard::models::{HostConfig, ResourcesUlimits};
 use crate::{
     core::{
         copy::CopyToContainer, healthcheck::Healthcheck, logs::consumer::LogConsumer,
-        mounts::Mount, ports::ContainerPort, ContainerState, ExecCommand, WaitFor,
+        mounts::Mount, ports::ContainerPort, ContainerState, ExecCommand, ImageReference,
+        ImageSelection, WaitFor,
     },
     Image, TestcontainersError,
 };
@@ -27,7 +28,7 @@ pub struct ContainerRequest<I: Image> {
     pub(crate) image: I,
     pub(crate) overridden_cmd: Vec<String>,
     pub(crate) image_name: Option<String>,
-    pub(crate) image_tag: Option<String>,
+    pub(crate) image_selection: Option<ImageSelection>,
     pub(crate) container_name: Option<String>,
     pub(crate) platform: Option<String>,
     pub(crate) network: Option<String>,
@@ -180,14 +181,42 @@ impl<I: Image> ContainerRequest<I> {
         }
     }
 
+    /// Resolves module defaults and request overrides into a complete image reference.
+    ///
+    /// Use this to inspect the effective image name and selection. `image()` exposes
+    /// the underlying module, whose defaults may differ from request overrides.
+    pub fn image_reference(&self) -> ImageReference {
+        ImageReference::new(
+            self.image_name
+                .as_deref()
+                .unwrap_or_else(|| self.image.name()),
+            self.image_selection
+                .clone()
+                .unwrap_or_else(|| self.image.image_selection()),
+        )
+    }
+
+    /// Formats the effective image reference passed to Docker.
     pub fn descriptor(&self) -> String {
-        let original_name = self.image.name();
-        let original_tag = self.image.tag();
+        self.image_reference().to_string()
+    }
 
-        let name = self.image_name.as_deref().unwrap_or(original_name);
-        let tag = self.image_tag.as_deref().unwrap_or(original_tag);
-
-        format!("{name}:{tag}")
+    /// Changes module-specific options while retaining all request overrides.
+    ///
+    /// The closure consumes and returns the same image type. Existing request
+    /// overrides take precedence over defaults changed by the closure.
+    ///
+    /// ```
+    /// use testcontainers::{GenericImage, ImageExt, core::IntoContainerPort};
+    /// let request = GenericImage::new("redis", "7.4")
+    ///     .with_tag("7.4-alpine")
+    ///     .configure_image(|image| image.with_exposed_port(6379.tcp()));
+    /// assert_eq!(request.descriptor(), "redis:7.4-alpine");
+    /// assert_eq!(request.expose_ports(), &[6379.tcp()]);
+    /// ```
+    pub fn configure_image(mut self, configure: impl FnOnce(I) -> I) -> Self {
+        self.image = configure(self.image);
+        self
     }
 
     pub fn ready_conditions(&self) -> Vec<WaitFor> {
@@ -264,7 +293,7 @@ impl<I: Image> From<I> for ContainerRequest<I> {
             image,
             overridden_cmd: Vec::new(),
             image_name: None,
-            image_tag: None,
+            image_selection: None,
             container_name: None,
             platform: None,
             network: None,
@@ -332,7 +361,7 @@ impl<I: Image + Debug> Debug for ContainerRequest<I> {
         repr.field("image", &self.image)
             .field("overridden_cmd", &self.overridden_cmd)
             .field("image_name", &self.image_name)
-            .field("image_tag", &self.image_tag)
+            .field("image_selection", &self.image_selection)
             .field("container_name", &self.container_name)
             .field("platform", &self.platform)
             .field("network", &self.network)

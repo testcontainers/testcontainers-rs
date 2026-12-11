@@ -49,6 +49,8 @@ nav:
       - features/networking.md
       - features/building_images.md
       - features/docker_compose.md
+  - Migration:
+      - migration/0.28-to-next.md
   - System Requirements:
       - system_requirements/docker.md
   - Contributing:

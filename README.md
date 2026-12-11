@@ -54,6 +54,11 @@ async fn test_redis() {
 }
 ```
 
+Image selection supports tags, digest-only references, and tag+digest references.
+See [selecting image content](docs/features/creating_container.md#selecting-image-content)
+and the [migration guide](docs/migration/0.28-to-next.md) for selection precedence,
+legacy `tag@digest` compatibility, and configuring modules after request options.
+
 ### Ready-to-use images
 
 The easiest way to use `testcontainers` is to depend on ready-to-use images (aka modules).

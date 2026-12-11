@@ -278,8 +278,8 @@ mod test {
             "testcontainers/helloworld"
         }
 
-        fn tag(&self) -> &str {
-            "1.3.0"
+        fn image_selection(&self) -> crate::core::ImageSelection {
+            crate::core::ImageSelection::from_tag("1.3.0")
         }
 
         fn ready_conditions(&self) -> Vec<WaitFor> {

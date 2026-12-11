@@ -13,7 +13,9 @@ use testcontainers::{
 let _container = GenericImage::new("redis", "7.2.4")
     .with_exposed_port(6379.tcp())
     .with_env_var("DEBUG", "1")
-    .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
+    .configure_image(|image| {
+        image.with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
+    })
     .start()
     .await
     .unwrap();
@@ -38,7 +40,7 @@ Before rolling your own, check the community modules that already package popula
 
 ```rust
 use testcontainers::{
-    core::{ContainerPort, WaitFor},
+    core::{ContainerPort, ImageSelection, WaitFor},
     runners::AsyncRunner,
     Image,
 };
@@ -61,8 +63,8 @@ impl Image for RedisImage {
         "redis"
     }
 
-    fn tag(&self) -> &str {
-        "7.2.4"
+    fn image_selection(&self) -> ImageSelection {
+        ImageSelection::Tag("7.2.4".into())
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {
@@ -96,3 +98,67 @@ let image = GenericImage::new("testcontainers/helloworld", "1.3.0")
 
 [community-modules]: ../quickstart/community_modules.md
 [community-modules-repo]: https://github.com/testcontainers/testcontainers-rs-modules-community
+
+## Selecting image content
+
+An image can be selected by tag, by digest alone, or by tag and digest together:
+
+```rust,no_run
+use testcontainers::{GenericImage, ImageExt, core::ImageSelection};
+
+let by_tag = GenericImage::new("redis", "7.4");
+let by_digest = GenericImage::new_with_selection(
+    "redis",
+    ImageSelection::Digest("sha256:<digest>".into()),
+);
+let annotated = by_tag.with_tag_and_digest("7.4", "sha256:<digest>");
+```
+
+`with_tag`, `with_digest`, and `with_tag_and_digest` replace the whole selection.
+`with_name` changes only the repository, retaining the selection. When both a tag
+and digest are present, the digest selects the content. A manifest-list digest
+still allows Docker to select the requested platform.
+
+Existing `tag@digest` inputs to `GenericImage::new`, `with_tag`, and
+`ImageSelection::from_tag` retain their original string representation. Reference validation
+remains with Docker, so malformed legacy inputs are not silently repaired.
+Every module implements `Image::image_selection`; the former `Image::tag` method is
+removed. Modules migrating composite tag defaults can use
+`ImageSelection::from_tag` in their selection implementation.
+
+Complete references can be parsed using `FromStr`, then converted into an image:
+
+```rust
+use testcontainers::{GenericImage, core::ImageReference};
+
+let reference: ImageReference = "localhost:5000/team/redis:7.4".parse()?;
+let image = GenericImage::from(reference);
+# Ok::<(), testcontainers::core::ParseImageReferenceError>(())
+```
+
+Parsing returns `ParseImageReferenceError` for malformed syntax or digest encoding.
+It preserves the image name without expanding Docker Hub defaults. A bare name
+such as `redis` selects `latest` when parsed. In contrast, `ImageReference::new`
+just combines already separated name and selection; Docker still validates that
+path when pulling or creating a container.
+
+## Configuring a module after request options
+
+Common options return a `ContainerRequest<I>`. Use `configure_image` to change the
+underlying module without losing the request's image overrides, environment,
+network, or other options:
+
+```rust,no_run
+use testcontainers::{GenericImage, ImageExt, core::IntoContainerPort};
+
+let request = GenericImage::new("redis", "7.4")
+    .with_network("test-network")
+    .with_tag("7.4-alpine")
+    .configure_image(|image| image.with_exposed_port(6379.tcp()));
+```
+
+The closure transforms the same module type. Request overrides continue to take
+precedence over any defaults changed by the closure.
+
+For compatibility details and before/after examples, see the
+[release migration guide](../migration/0.28-to-next.md).
