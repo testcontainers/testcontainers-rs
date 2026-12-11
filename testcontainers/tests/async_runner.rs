@@ -580,3 +580,30 @@ async fn async_tmpfs_mount_with_multiple_sizes() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn async_copy_directory_with_sparse_file() -> anyhow::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let source = tempfile::tempdir()?;
+    let path = source.path().join("sparse.bin");
+    let mut file = std::fs::File::create(&path)?;
+    file.set_len(1024 * 1024)?;
+    file.write_all(b"head")?;
+    file.seek(SeekFrom::End(-4))?;
+    file.write_all(b"tail")?;
+    drop(file);
+
+    let container = GenericImage::new("alpine", "3")
+        .with_copy_to("/tmp/sparse", source.path())
+        .with_cmd(["sleep", "60"])
+        .start()
+        .await?;
+    let destination = tempfile::tempdir()?;
+    let copied = destination.path().join("sparse.bin");
+    container
+        .copy_file_from("/tmp/sparse/sparse.bin", copied.as_path())
+        .await?;
+    assert_eq!(std::fs::read(copied)?, std::fs::read(path)?);
+    container.rm().await?;
+    Ok(())
+}

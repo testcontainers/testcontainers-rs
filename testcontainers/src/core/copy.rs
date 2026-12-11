@@ -328,6 +328,8 @@ fn append_tar_file(
     let meta = std::fs::metadata(source_file_path).map_err(CopyToContainerError::IoError)?;
 
     if meta.is_dir() {
+        // Docker's archive extractor does not support GNU sparse entries.
+        ar.sparse(false);
         return ar
             .append_dir_all(target_path, source_file_path)
             .map_err(CopyToContainerError::IoError);
@@ -547,6 +549,39 @@ mod tests {
         let entry = entries.next().unwrap().unwrap();
 
         assert_eq!(entry.header().mode().unwrap(), 0o640);
+    }
+
+    #[tokio::test]
+    async fn tar_directory_encodes_sparse_files_as_regular_files() {
+        use std::io::{Seek, SeekFrom};
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sparse.bin");
+        let mut file = File::create(&path).unwrap();
+        file.set_len(1024 * 1024).unwrap();
+        file.write_all(b"head").unwrap();
+        file.seek(SeekFrom::End(-4)).unwrap();
+        file.write_all(b"tail").unwrap();
+
+        let bytes = CopyToContainer::new(dir.path(), "/data")
+            .tar()
+            .await
+            .unwrap();
+        let mut archive = Archive::new(std::io::Cursor::new(bytes));
+        let mut found = false;
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            if entry.path().unwrap().ends_with("sparse.bin") {
+                assert!(entry.header().entry_type().is_file());
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                assert_eq!(data.len(), 1024 * 1024);
+                assert_eq!(&data[..4], b"head");
+                assert!(data[4..data.len() - 4].iter().all(|byte| *byte == 0));
+                assert_eq!(&data[data.len() - 4..], b"tail");
+                found = true;
+            }
+        }
+        assert!(found);
     }
 
     #[tokio::test]
