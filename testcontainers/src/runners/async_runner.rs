@@ -266,7 +266,7 @@ where
         }
 
         let network = container_req.networks.resolve(&client).await?;
-        container_req.networks.configure_primary(&mut config);
+        container_req.networks.configure_network_mode(&mut config);
 
         let mut options_builder: Option<CreateContainerOptionsBuilder> = None;
 
@@ -397,16 +397,14 @@ where
             });
         }
 
-        // An explicit endpoint takes precedence over network_mode in Docker.
-        // Let an overridden mode select its own endpoint instead of retaining the old one.
-        if config
+        // Select endpoint aliases after the modifier has chosen the effective primary network.
+        let primary_network = config
             .host_config
             .as_ref()
-            .and_then(|host| host.network_mode.as_deref())
-            != container_req.network()
-        {
-            config.networking_config = None;
-        }
+            .and_then(|host| host.network_mode.clone());
+        config.networking_config = container_req
+            .networks
+            .endpoint_config(primary_network.as_deref());
 
         let cmd: Vec<_> = container_req.cmd().map(|v| v.to_string()).collect();
         if !cmd.is_empty() {
@@ -439,7 +437,7 @@ where
         let mut guard = CreatedContainerGuard::new(container_id.clone(), client.clone());
         container_req
             .networks
-            .connect_remaining(&client, &container_id)
+            .connect_remaining(&client, &container_id, primary_network.as_deref())
             .await?;
 
         let copy_to_sources: Vec<&CopyToContainer> = container_req.copy_to_sources().collect();

@@ -174,31 +174,43 @@ impl NetworkAttachments {
         }
         Ok(guards)
     }
-    pub(crate) fn configure_primary(&self, config: &mut bollard::models::ContainerCreateBody) {
-        use bollard::models::{EndpointSettings, NetworkingConfig};
+    pub(crate) fn configure_network_mode(&self, config: &mut bollard::models::ContainerCreateBody) {
         if let Some(first) = self.0.first() {
             if let Some(host) = config.host_config.as_mut() {
                 host.network_mode = Some(first.name.clone());
             }
-            if !first.is_mode() {
-                config.networking_config = Some(NetworkingConfig {
-                    endpoints_config: Some(HashMap::from([(
-                        first.name.clone(),
-                        EndpointSettings {
-                            aliases: Some(first.aliases.clone()),
-                            ..Default::default()
-                        },
-                    )])),
-                });
-            }
         }
+    }
+    pub(crate) fn endpoint_config(
+        &self,
+        primary_network: Option<&str>,
+    ) -> Option<bollard::models::NetworkingConfig> {
+        use bollard::models::{EndpointSettings, NetworkingConfig};
+        self.0
+            .iter()
+            .find(|network| Some(network.name()) == primary_network && !network.is_mode())
+            .map(|network| NetworkingConfig {
+                endpoints_config: Some(HashMap::from([(
+                    network.name.clone(),
+                    EndpointSettings {
+                        aliases: Some(network.aliases.clone()),
+                        ..Default::default()
+                    },
+                )])),
+            })
     }
     pub(crate) async fn connect_remaining(
         &self,
         client: &Client,
         container: &str,
+        primary_network: Option<&str>,
     ) -> Result<(), ClientError> {
-        for network in self.0.iter().skip(1) {
+        for network in self
+            .0
+            .iter()
+            .skip(1)
+            .filter(|network| Some(network.name()) != primary_network)
+        {
             client
                 .connect_network(&network.name, container, &network.aliases)
                 .await?;

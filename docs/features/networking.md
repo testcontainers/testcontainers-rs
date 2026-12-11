@@ -57,7 +57,10 @@ for other network drivers is ultimately determined by Docker.
 
 If `with_host_config_modifier` overrides the primary `network_mode`, Docker uses
 that mode instead. Aliases from the replaced attachment are not transferred to
-it. A named network selected by this low-level override must already exist.
+it. If the mode selects another configured attachment, that attachment's aliases
+are used and it is not connected a second time. Other additional attachments
+remain connected. A named network selected outside the attachment list must
+already exist.
 
 ### Creation and cleanup
 

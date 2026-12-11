@@ -325,3 +325,38 @@ async fn host_config_modifier_can_override_the_primary_network() -> anyhow::Resu
     owner.rm().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn selecting_a_secondary_attachment_preserves_its_aliases() -> anyhow::Result<()> {
+    let a = network_name("override-a");
+    let b = network_name("override-b");
+    let c = network_name("override-c");
+    let selected = b.clone();
+    let container = sleeper()
+        .with_network((&a, ["database"]))
+        .add_network((&b, ["metrics"]))
+        .add_network((&c, ["logs"]))
+        .with_host_config_modifier(move |host| host.network_mode = Some(selected.clone()))
+        .start()
+        .await?;
+    let docker = docker_client_instance().await?;
+    let inspected = docker
+        .inspect_container(
+            container.id(),
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        )
+        .await?;
+    let endpoints = inspected.network_settings.unwrap().networks.unwrap();
+    let aliases = endpoints[&b].aliases.as_ref().unwrap();
+    assert!(aliases.iter().any(|alias| alias == "metrics"));
+    assert!(!aliases.iter().any(|alias| alias == "database"));
+    assert!(!endpoints.contains_key(&a));
+    assert!(endpoints[&c]
+        .aliases
+        .as_ref()
+        .unwrap()
+        .iter()
+        .any(|alias| alias == "logs"));
+    container.rm().await?;
+    Ok(())
+}
