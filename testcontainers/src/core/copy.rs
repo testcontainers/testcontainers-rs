@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -22,7 +25,7 @@ pub struct CopyTargetOptions {
 #[derive(Debug, Clone)]
 pub enum CopyDataSource {
     File(PathBuf),
-    Data(Vec<u8>),
+    Data(Cow<'static, [u8]>),
 }
 
 /// Errors that can occur while materializing data copied from a container.
@@ -242,9 +245,34 @@ impl From<PathBuf> for CopyDataSource {
         CopyDataSource::File(value)
     }
 }
+
 impl From<Vec<u8>> for CopyDataSource {
     fn from(value: Vec<u8>) -> Self {
-        CopyDataSource::Data(value)
+        CopyDataSource::Data(Cow::Owned(value))
+    }
+}
+
+impl From<String> for CopyDataSource {
+    fn from(value: String) -> Self {
+        CopyDataSource::Data(Cow::Owned(value.into_bytes()))
+    }
+}
+
+impl From<&'static [u8]> for CopyDataSource {
+    fn from(value: &'static [u8]) -> Self {
+        CopyDataSource::Data(Cow::Borrowed(value))
+    }
+}
+
+impl<const N: usize> From<&'static [u8; N]> for CopyDataSource {
+    fn from(value: &'static [u8; N]) -> Self {
+        CopyDataSource::Data(Cow::Borrowed(value))
+    }
+}
+
+impl From<&'static str> for CopyDataSource {
+    fn from(value: &'static str) -> Self {
+        CopyDataSource::Data(Cow::Borrowed(value.as_bytes()))
     }
 }
 
@@ -324,7 +352,7 @@ async fn append_tar_file(
 
 async fn append_tar_bytes(
     ar: &mut tokio_tar::Builder<Vec<u8>>,
-    data: &Vec<u8>,
+    data: &[u8],
     target: &CopyTargetOptions,
 ) -> Result<(), CopyToContainerError> {
     let relative_target_path = make_path_relative(target.target());
@@ -334,7 +362,7 @@ async fn append_tar_bytes(
     header.set_mode(target.mode().unwrap_or(0o0644));
     header.set_cksum();
 
-    ar.append_data(&mut header, relative_target_path, data.as_slice())
+    ar.append_data(&mut header, relative_target_path, data)
         .await
         .map_err(CopyToContainerError::IoError)?;
 
@@ -359,6 +387,69 @@ mod tests {
     use tokio_tar::Archive;
 
     use super::*;
+
+    #[test]
+    fn static_copy_sources_are_borrowed() {
+        let cases: [(CopyDataSource, &'static [u8]); 5] = [
+            ("hello".into(), b"hello"),
+            ((&b"hello"[..]).into(), b"hello"),
+            (b"hello".into(), b"hello"),
+            (b"".into(), b""),
+            (
+                include_bytes!("../../Cargo.toml").into(),
+                include_bytes!("../../Cargo.toml"),
+            ),
+        ];
+        for (source, expected) in cases {
+            match source {
+                CopyDataSource::Data(Cow::Borrowed(data)) => {
+                    assert_eq!(data, expected);
+                }
+                _ => panic!("static data must stay borrowed"),
+            }
+        }
+    }
+
+    #[test]
+    fn owned_copy_sources_reuse_their_buffers() {
+        let text = String::from("hello");
+        let bytes = vec![1, 2, 3];
+        let text_ptr = text.as_ptr();
+        let bytes_ptr = bytes.as_ptr();
+        let cases: [(CopyDataSource, *const u8, &[u8]); 2] = [
+            (text.into(), text_ptr, b"hello"),
+            (bytes.into(), bytes_ptr, &[1, 2, 3]),
+        ];
+        for (source, expected_ptr, expected) in cases {
+            match source {
+                CopyDataSource::Data(Cow::Owned(data)) => {
+                    assert_eq!(data, expected);
+                    assert_eq!(data.as_ptr(), expected_ptr);
+                }
+                _ => panic!("owned data must stay owned"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn static_byte_arrays_can_be_copied() {
+        let cases: [(CopyToContainer, &[u8]); 2] = [
+            (CopyToContainer::new(b"hello", "data.bin"), b"hello"),
+            (
+                CopyToContainer::new(include_bytes!("../../Cargo.toml"), "data.bin"),
+                include_bytes!("../../Cargo.toml"),
+            ),
+        ];
+        for (source, expected) in cases {
+            let tar_bytes = source.tar().await.unwrap();
+            let mut archive = Archive::new(std::io::Cursor::new(tar_bytes));
+            let mut entries = archive.entries().unwrap();
+            let mut entry = entries.next().await.unwrap().unwrap();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, expected);
+        }
+    }
 
     #[tokio::test]
     async fn copytocontainer_tar_file_success() {
