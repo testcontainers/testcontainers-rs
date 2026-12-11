@@ -78,6 +78,12 @@ async fn is_in_container() -> bool {
 // Mostly wrapper around bollard errors, because they are not very user-friendly.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
+    #[error(transparent)]
+    NetworkConfiguration(#[from] crate::core::NetworkConfigurationError),
+    #[error(transparent)]
+    NetworkReuse(#[from] crate::core::NetworkReuseError),
+    #[error("failed to connect container to network: {0}")]
+    ConnectNetwork(BollardError),
     #[error("failed to initialize a docker client: {0}")]
     Init(BollardError),
     #[error("configuration error: {0}")]
@@ -373,7 +379,29 @@ impl Client {
         self.bollard.logs(container_id, Some(options)).into()
     }
 
-    /// Creates a network with given name and returns an ID
+    /// Connects a container to an additional network with endpoint-local aliases.
+    pub(crate) async fn connect_network(
+        &self,
+        network: &str,
+        container: &str,
+        aliases: &[String],
+    ) -> Result<(), ClientError> {
+        self.bollard
+            .connect_network(
+                network,
+                bollard::models::NetworkConnectRequest {
+                    container: container.into(),
+                    endpoint_config: Some(bollard::models::EndpointSettings {
+                        aliases: Some(aliases.to_vec()),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .map_err(ClientError::ConnectNetwork)
+    }
+
+    /// Creates a network with given name and returns an ID.
     pub(crate) async fn create_network(&self, name: &str) -> Result<String, ClientError> {
         let network = self
             .bollard

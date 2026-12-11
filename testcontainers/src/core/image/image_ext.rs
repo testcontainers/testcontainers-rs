@@ -9,7 +9,8 @@ use crate::{
         copy::{CopyDataSource, CopyTargetOptions, CopyToContainer},
         healthcheck::Healthcheck,
         logs::consumer::LogConsumer,
-        CgroupnsMode, ContainerPort, Host, ImageSelection, Mount, PortMapping, WaitFor,
+        CgroupnsMode, ContainerPort, Host, ImageSelection, Mount, NetworkAttachment, PortMapping,
+        WaitFor,
     },
     ContainerRequest, Image,
 };
@@ -103,8 +104,32 @@ pub trait ImageExt<I: Image> {
     /// ```
     fn with_platform(self, platform: impl Into<String>) -> ContainerRequest<I>;
 
-    /// Sets the network the container will be connected to.
-    fn with_network(self, network: impl Into<String>) -> ContainerRequest<I>;
+    /// Replaces all attachments with one network (optionally with aliases).
+    /// Accepts a name, `(name, aliases)` tuple, or [`NetworkAttachment`]. A named
+    /// network is created if missing; existing external networks are never removed.
+    /// Legacy modes `default`, `bridge`, `host`, `none`, and `container:<id>` must
+    /// be used alone and without aliases. Validation happens before Docker startup.
+    fn with_network(self, network: impl Into<NetworkAttachment>) -> ContainerRequest<I>;
+
+    /// Replaces all attachments. An empty list restores Docker default networking.
+    /// Repeated names within the input are merged, retaining all unique aliases.
+    fn with_networks(
+        self,
+        networks: impl IntoIterator<Item = impl Into<NetworkAttachment>>,
+    ) -> ContainerRequest<I>;
+
+    /// Adds an attachment, merging aliases when the same network is already present.
+    ///
+    /// ```
+    /// use testcontainers::{GenericImage, ImageExt};
+    /// let request = GenericImage::new("postgres", "17-alpine")
+    ///     .with_network(("backend", ["database"]))
+    ///     .add_network(("monitoring", ["postgres-metrics"]))
+    ///     .add_network(("backend", ["postgres"]));
+    /// assert_eq!(request.networks().len(), 2);
+    /// assert_eq!(request.networks()[0].aliases(), &["database", "postgres"]);
+    /// ```
+    fn add_network(self, network: impl Into<NetworkAttachment>) -> ContainerRequest<I>;
 
     /// Adds the specified label to the container.
     ///
@@ -385,12 +410,21 @@ impl<RI: Into<ContainerRequest<I>>, I: Image> ImageExt<I> for RI {
         }
     }
 
-    fn with_network(self, network: impl Into<String>) -> ContainerRequest<I> {
-        let container_req = self.into();
-        ContainerRequest {
-            network: Some(network.into()),
-            ..container_req
-        }
+    fn with_network(self, network: impl Into<NetworkAttachment>) -> ContainerRequest<I> {
+        self.with_networks([network.into()])
+    }
+    fn with_networks(
+        self,
+        networks: impl IntoIterator<Item = impl Into<NetworkAttachment>>,
+    ) -> ContainerRequest<I> {
+        let mut request = self.into();
+        request.networks.replace(networks);
+        request
+    }
+    fn add_network(self, network: impl Into<NetworkAttachment>) -> ContainerRequest<I> {
+        let mut request = self.into();
+        request.networks.add(network.into());
+        request
     }
 
     fn with_label(self, key: impl Into<String>, value: impl Into<String>) -> ContainerRequest<I> {

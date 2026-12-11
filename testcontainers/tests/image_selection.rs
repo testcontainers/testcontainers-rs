@@ -71,7 +71,7 @@ fn configure_image_preserves_request_options() {
             image.with_exposed_port(testcontainers::core::IntoContainerPort::tcp(80))
         });
     assert_eq!(request.descriptor(), "mirror/example@sha256:abc");
-    assert_eq!(request.network().as_deref(), Some("test-net"));
+    assert_eq!(request.network(), Some("test-net"));
     assert!(request.env_vars().any(|(k, v)| k == "KEY" && v == "value"));
     assert_eq!(request.expose_ports().len(), 1);
 }

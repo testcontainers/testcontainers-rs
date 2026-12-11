@@ -16,6 +16,7 @@ pub use self::{
         ParseImageReferenceError,
     },
     mounts::{AccessMode, Mount, MountTmpfsOptions, MountType},
+    network::{NetworkAttachment, NetworkConfigurationError, NetworkReuseError},
     ports::{ContainerPort, IntoContainerPort},
     wait::{cmd_wait::CmdWaitFor, WaitFor},
 };

@@ -34,7 +34,7 @@ pub(crate) mod raw;
 pub struct ContainerAsync<I: Image> {
     pub(super) raw: raw::RawContainer,
     image: ContainerRequest<I>,
-    network: Option<Arc<Network>>,
+    network: Vec<Arc<Network>>,
     dropped: bool,
     #[cfg(feature = "host-port-exposure")]
     host_port_exposure: Option<HostPortExposure>,
@@ -52,7 +52,7 @@ where
         id: String,
         docker_client: Arc<Client>,
         container_req: ContainerRequest<I>,
-        network: Option<Arc<Network>>,
+        network: Vec<Arc<Network>>,
         #[cfg(feature = "host-port-exposure")] host_port_exposure: Option<HostPortExposure>,
     ) -> Result<ContainerAsync<I>> {
         let ready_conditions = container_req.ready_conditions();
@@ -76,7 +76,7 @@ where
         id: String,
         docker_client: Arc<Client>,
         mut container_req: ContainerRequest<I>,
-        network: Option<Arc<Network>>,
+        network: Vec<Arc<Network>>,
         #[cfg(feature = "host-port-exposure")] host_port_exposure: Option<HostPortExposure>,
     ) -> ContainerAsync<I> {
         #[cfg(feature = "reusable-containers")]
