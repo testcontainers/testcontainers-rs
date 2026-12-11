@@ -1,6 +1,6 @@
 [package]
 name = "testcontainers"
-version = "0.27.3"
+version = "0.28.0"
 categories = ["development-tools::testing"]
 readme = "README.md"
 authors.workspace = true
@@ -17,21 +17,20 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 async-trait = { version = "0.1" }
-bollard = { version = "0.20.0", features = ["buildkit_providerless", "time"] }
+bollard = { version = "0.22.0", features = ["buildkit_providerless", "time"] }
 http = "1.1"
 bytes = "1.6.0"
-conquer-once = { version = "0.4", optional = true }
-docker-compose-types = { version = "0.23", optional = true }
+docker-compose-types = { version = "0.24", optional = true }
 docker_credential = "1.3.1"
 either = "1.12.0"
 etcetera = "0.11.0"
-futures = "0.3"
-itertools = "0.14"
+futures = { version = "0.3", default-features = false, features = ["std"] }
+itertools = "0.15"
 log = "0.4"
 memchr = "2.7.2"
-parse-display = "0.9.0"
+parse-display = "0.11.0"
 pin-project-lite = "0.2.14"
-russh = { version = "0.60.0", default-features = false, optional = true }
+russh = { version = "0.65.0", default-features = false, optional = true }
 reqwest = { version = "0.13.1", features = [
     "json",
     "charset",
@@ -45,9 +44,9 @@ signal-hook = { version = "0.4", optional = true }
 thiserror = "2.0.3"
 tokio = { version = "1", features = ["macros", "fs", "rt-multi-thread", "process"] }
 tokio-stream = "0.1.15"
-astral-tokio-tar = "0.6.1"
+astral-tokio-tar = "0.7.0"
 tokio-util = { version = "0.7.10", features = ["io"] }
-ferroid = { version = "2.0.0", features = ["std", "ulid", "base32"] }
+ferroid = { version = "3", features = ["ulid", "thread-rng", "base32"] }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1.8.0", features = ["v4"], optional = true }
 
@@ -57,7 +56,7 @@ ring = ["bollard/ssl"]
 aws-lc-rs = ["bollard/aws-lc-rs"]
 ssl = ["bollard/ssl_providerless"]
 blocking = []
-watchdog = ["signal-hook", "conquer-once"]
+watchdog = ["signal-hook", "tokio/signal"]
 http_wait = ["http_wait_plain", "reqwest/rustls"]
 http_wait_plain = ["reqwest"]
 properties-config = ["serde-java-properties"]
@@ -68,7 +67,7 @@ docker-compose = ["dep:docker-compose-types", "dep:uuid"]
 
 [dev-dependencies]
 anyhow = "1.0.86"
-pretty_env_logger = "0.5"
+pretty_env_logger = "0.6"
 reqwest = { version = "0.13.1", features = [
     "blocking",
 ], default-features = false }

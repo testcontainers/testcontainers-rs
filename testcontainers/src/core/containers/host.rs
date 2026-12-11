@@ -1,6 +1,6 @@
 use std::{convert::TryFrom, future, sync::Arc, time::Duration};
 
-use ferroid::{base32::Base32UlidExt, id::ULID};
+use ferroid::{base32::Base32Ext, id::ULID};
 use log::{debug, trace};
 use russh::{client, Channel, Disconnect};
 use tokio::{
@@ -179,7 +179,7 @@ fn prepare_host_exposure<I: Image>(
         ssh_retry_delay: Duration::from_millis(100),
         ssh_max_retry_delay: Duration::from_millis(2000),
         ssh_image: "testcontainers/sshd",
-        ssh_tag: "1.3.0",
+        ssh_tag: "1.4.0",
     }))
 }
 
@@ -400,7 +400,7 @@ impl client::Handler for HostExposeHandler {
 
     fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKey,
+        _server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> impl future::Future<Output = Result<bool, Self::Error>> + Send {
         // skip server key verification for the ephemeral SSHD sidecar
         future::ready(Ok(true))
@@ -413,6 +413,7 @@ impl client::Handler for HostExposeHandler {
         connected_port: u32,
         originator_address: &str,
         originator_port: u32,
+        reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> impl future::Future<Output = Result<(), Self::Error>> + Send {
         let client = self.clone();
@@ -434,6 +435,8 @@ impl client::Handler for HostExposeHandler {
                     originator_port,
                 )
                 .await?;
+
+            reply.accept().await;
 
             client.start_forward_connection(channel, stream, remote_port);
 
