@@ -31,10 +31,10 @@ use ferroid::{base32::Base32UlidExt, id::ULID};
 use futures::{StreamExt, TryStreamExt};
 use tar::{Archive as TarArchive, EntryType};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, ReadBuf, Take},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf, Take},
     sync::{Mutex, OnceCell},
 };
-use tokio_util::io::StreamReader;
+use tokio_util::io::{StreamReader, SyncIoBridge};
 use url::Url;
 
 use crate::core::{
@@ -462,12 +462,9 @@ impl Client {
             .map_err(ClientError::CopyFromContainerError)
     }
 
-    /// Streams the first regular file of the tar `reader` into `target`.
-    ///
-    /// The synchronous `tar` parser runs over the bytes buffered so far, and more are read from
-    /// `reader` until the file's header is complete, parsing again only once the buffer has
-    /// doubled so a large header costs linear work. The payload then streams from the buffered
-    /// remainder followed by `reader`, and must yield exactly the size its header declares.
+    /// Streams the first regular file into `target`. A bounded pipe feeds the synchronous
+    /// parser without retaining skipped payloads or replaying metadata. Dropping this future
+    /// closes the pipe, waking the parser even if the original reader never yields again.
     async fn extract_file_entry<R, T>(
         mut reader: R,
         target: T,
@@ -477,66 +474,75 @@ impl Client {
         T: CopyFileFromContainer,
     {
         const READ_CHUNK: usize = 8 * 1024;
-
-        let mut buffered = Vec::new();
-        let mut complete = false;
-        let mut parse_at = 0;
-        let (payload_offset, size) = loop {
-            if complete || buffered.len() >= parse_at {
-                if let Some(located) = Self::locate_file_entry(&buffered, complete)? {
-                    break located;
+        let (header_reader, mut header_writer) = tokio::io::duplex(READ_CHUNK);
+        let mut parser = tokio::task::spawn_blocking(move || {
+            let mut bridge = SyncIoBridge::new(header_reader);
+            Self::scan_entries(&mut bridge).map(|size| (bridge.into_inner(), size))
+        });
+        let mut buffer = [0; READ_CHUNK];
+        let mut pending = 0..0;
+        let (header_reader, size) = loop {
+            let mut pipe_closed = false;
+            let feed = async {
+                if pending.is_empty() {
+                    let count = reader.read(&mut buffer).await?;
+                    pending = 0..count;
+                    if count == 0 {
+                        header_writer.shutdown().await?;
+                        return Ok::<_, io::Error>(false);
+                    }
                 }
-                parse_at = buffered.len().saturating_mul(2);
+                let count = header_writer
+                    .write(&buffer[pending.clone()])
+                    .await
+                    .inspect_err(|_| {
+                        pipe_closed = true;
+                    })?;
+                if count == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "tar header pipe closed",
+                    ));
+                }
+                pending.start += count;
+                Ok(true)
+            };
+            tokio::select! {
+                biased;
+                result = &mut parser => {
+                    break result.map_err(|error| CopyFromContainerError::Io(io::Error::other(error)))??;
+                }
+                result = feed => {
+                    if pipe_closed {
+                        // The parser can reject an entry before its JoinHandle wakes us.
+                        // Preserve that error rather than replacing it with BrokenPipe.
+                        drop(header_writer);
+                        return match parser.await {
+                            Ok(Err(error)) => Err(error),
+                            Ok(Ok(_)) => Err(CopyFromContainerError::Io(io::Error::other("tar parser closed its input unexpectedly"))),
+                            Err(error) => Err(CopyFromContainerError::Io(io::Error::other(error))),
+                        };
+                    }
+                    if !result.map_err(CopyFromContainerError::Io)? {
+                        break parser.await.map_err(|error| CopyFromContainerError::Io(io::Error::other(error)))??;
+                    }
+                }
             }
-            buffered.reserve(READ_CHUNK);
-            complete = reader
-                .read_buf(&mut buffered)
-                .await
-                .map_err(CopyFromContainerError::Io)?
-                == 0;
         };
+        drop(header_writer);
 
-        let payload_start = usize::try_from(payload_offset)
-            .ok()
-            .filter(|&start| start <= buffered.len())
-            .ok_or_else(|| {
-                CopyFromContainerError::Io(io::Error::other(
-                    "tar entry payload starts past the parsed header",
-                ))
-            })?;
-        if let Some(payload_end) = usize::try_from(size)
-            .ok()
-            .and_then(|size| payload_start.checked_add(size))
-        {
-            buffered.truncate(payload_end);
-        }
-        let mut buffered = io::Cursor::new(buffered);
-        buffered.set_position(payload_offset);
-
-        let payload = ExactSizeReader::new(AsyncReadExt::chain(buffered, reader), size);
-        target.copy_from_reader(payload).await
+        // The pipe may contain read-ahead bytes, followed by an unsent part of the last
+        // chunk. Preserve both before continuing directly from the original reader.
+        let buffered = io::Cursor::new(buffer[pending].to_vec());
+        let payload = header_reader.chain(buffered).chain(reader);
+        target
+            .copy_from_reader(ExactSizeReader::new(payload, size))
+            .await
     }
 
-    /// Finds the first regular file in the tar bytes `data` and returns its payload offset and
-    /// size, or `None` when `data` ends before that is known and the stream is not `complete`.
-    fn locate_file_entry(
-        data: &[u8],
-        complete: bool,
-    ) -> Result<Option<(u64, u64)>, CopyFromContainerError> {
-        let mut source = BufferedArchive {
-            remaining: data,
-            exhausted: false,
-        };
-        match Self::scan_entries(&mut source) {
-            Ok(located) => Ok(Some(located)),
-            Err(_) if source.exhausted && !complete => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Reads tar headers from `source` up to the first regular file and returns its payload
-    /// offset and size.
-    fn scan_entries(source: impl Read) -> Result<(u64, u64), CopyFromContainerError> {
+    /// Reads tar headers up to the first regular file, leaving its payload unread,
+    /// and returns its size. Skipped file payloads are discarded incrementally.
+    fn scan_entries(source: impl Read) -> Result<u64, CopyFromContainerError> {
         let mut archive = TarArchive::new(source);
         for entry in archive.entries().map_err(CopyFromContainerError::Io)? {
             let entry = entry.map_err(CopyFromContainerError::Io)?;
@@ -545,11 +551,9 @@ impl Client {
                 | EntryType::GNULongLink
                 | EntryType::XGlobalHeader
                 | EntryType::XHeader
-                | EntryType::GNUSparse => continue, // skip metadata entries
+                | EntryType::GNUSparse => continue, // skip extension entries and sparse files
                 EntryType::Directory => return Err(CopyFromContainerError::IsDirectory),
-                EntryType::Regular | EntryType::Continuous => {
-                    return Ok((entry.raw_file_position(), entry.size()))
-                }
+                EntryType::Regular | EntryType::Continuous => return Ok(entry.size()),
                 et => return Err(CopyFromContainerError::UnsupportedEntry(et)),
             }
         }
@@ -933,22 +937,6 @@ where
 /// an image descriptor has no explicit registry prefix (e.g. `postgres:16`).
 const DOCKER_HUB_REGISTRY: &str = "index.docker.io";
 
-/// Tar bytes buffered so far, recording whether the parser asked for more than they hold.
-struct BufferedArchive<'a> {
-    remaining: &'a [u8],
-    exhausted: bool,
-}
-
-impl Read for BufferedArchive<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.remaining.is_empty() && !buf.is_empty() {
-            self.exhausted = true;
-            return Ok(0);
-        }
-        Read::read(&mut self.remaining, buf)
-    }
-}
-
 /// Yields exactly `size` bytes of `inner`, failing with `UnexpectedEof` if it ends sooner.
 struct ExactSizeReader<R> {
     inner: Take<R>,
@@ -1120,6 +1108,98 @@ mod tests {
         header.set_size(u64::try_from(size).unwrap());
         header.set_mode(0o644);
         header
+    }
+
+    #[tokio::test]
+    async fn extract_file_entry_skips_sparse_payload_with_bounded_buffer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct ObservedReader {
+            data: std::io::Cursor<Vec<u8>>,
+            max_capacity: Arc<AtomicUsize>,
+        }
+        impl AsyncRead for ObservedReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.max_capacity
+                    .fetch_max(buf.remaining(), Ordering::Relaxed);
+                let start = self.data.position() as usize;
+                let len = (self.data.get_ref().len() - start)
+                    .min(buf.remaining())
+                    .min(4096);
+                buf.put_slice(&self.data.get_ref()[start..start + len]);
+                self.data.set_position((start + len) as u64);
+                Poll::Ready(Ok(()))
+            }
+        }
+        let payload = vec![42; 2 * 1024 * 1024];
+        let mut sparse = tar::Header::new_gnu();
+        sparse.set_entry_type(EntryType::GNUSparse);
+        sparse.set_size(payload.len() as u64);
+        sparse.set_mode(0o644);
+        let gnu = sparse.as_gnu_mut().unwrap();
+        gnu.set_real_size(payload.len() as u64);
+        gnu.sparse[0].set_offset(0);
+        gnu.sparse[0].set_length(payload.len() as u64);
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_data(&mut sparse, "sparse.bin", payload.as_slice())
+            .unwrap();
+        builder
+            .append_data(
+                &mut ustar_header(EntryType::Regular, 7),
+                "file.txt",
+                &b"payload"[..],
+            )
+            .unwrap();
+        let data = builder.into_inner().unwrap();
+
+        let max_capacity = Arc::new(AtomicUsize::new(0));
+        let reader = ObservedReader {
+            data: std::io::Cursor::new(data),
+            max_capacity: max_capacity.clone(),
+        };
+        let copied = Client::extract_file_entry(reader, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(copied, b"payload");
+        let maximum = max_capacity.load(Ordering::Relaxed);
+        assert!(
+            maximum <= 64 * 1024,
+            "buffer grew with skipped sparse payload: {maximum}"
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_file_entry_returns_before_archive_eof() {
+        let payload = b"payload";
+        let pax_path = format!("pax/{}/result.txt", vec!["d".repeat(100); 30].join("/"));
+        let archive = archive_with_pax_header(&pax_path, payload);
+        let mut parsed = TarArchive::new(std::io::Cursor::new(&archive));
+        let mut entries = parsed.entries().unwrap();
+        let entry = entries.next().unwrap().unwrap();
+        let payload_end = usize::try_from(entry.raw_file_position() + entry.size()).unwrap();
+        let prefix = archive[..payload_end].to_vec();
+        let (reader, mut writer) = tokio::io::duplex(97);
+        let feeder = tokio::spawn(async move {
+            writer.write_all(&prefix).await.unwrap();
+            writer // Keep the archive stream open after the complete first file.
+        });
+
+        let copied = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            Client::extract_file_entry(reader, Vec::new()),
+        )
+        .await;
+        let _writer = feeder.await.unwrap();
+        assert_eq!(
+            copied
+                .expect("complete first file must not wait for more archive bytes")
+                .unwrap(),
+            payload
+        );
     }
 
     /// Encodes one PAX record, whose leading decimal length counts the whole record itself.
