@@ -7,8 +7,13 @@ use crate::{
 ///
 /// The various methods on this struct allow for configuring the resulting container using the
 /// builder pattern. Further configuration is available through the [`ImageExt`] extension trait.
-/// Make sure to invoke the configuration methods on [`GenericImage`] first, before those from
-/// [`ImageExt`].
+/// Call image-specific methods before [`ImageExt`] methods, or use
+/// [`ContainerRequest::configure_image`](crate::ContainerRequest::configure_image)
+/// to continue configuring the image after creating a request.
+///
+/// [`Image::selector`] exposes the full content selection. The legacy
+/// [`Image::tag`] accessor returns only the tag component for tag+digest images,
+/// and an empty string for digest-only images.
 ///
 /// For example:
 ///
@@ -52,11 +57,24 @@ pub struct GenericImage {
 }
 
 impl GenericImage {
+    /// Creates an image from a repository and tag. Legacy `tag@digest` inputs
+    /// retain the same Docker reference. To avoid a tag entirely, use
+    /// [`GenericImage::new_with_selector`].
     pub fn new<S: Into<String>>(name: S, tag: S) -> GenericImage {
         Self::new_with_selector(name, ImageSelector::from_tag(tag))
     }
 
     /// Creates an image selected by tag, digest, or both.
+    ///
+    /// ```
+    /// use testcontainers::{GenericImage, Image, core::ImageSelector};
+    /// let image = GenericImage::new_with_selector(
+    ///     "redis", ImageSelector::Digest("sha256:example".into()),
+    /// );
+    /// assert_eq!(image.selector(), ImageSelector::Digest("sha256:example".into()));
+    /// ```
+    /// Replace the illustrative digest with a registry digest before starting.
+    /// Docker validates references at pull/create time.
     pub fn new_with_selector(name: impl Into<String>, selector: ImageSelector) -> Self {
         Self {
             name: name.into(),

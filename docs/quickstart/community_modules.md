@@ -56,6 +56,29 @@ use testcontainers_modules::{
 fn create_redis() -> ContainerRequest<Redis> {
     Redis::default()
         .with_tag("6.2-alpine")
-        .with_env_var(("REDIS_PASSWORD", "my_secret_password"))
+        .with_env_var("REDIS_PASSWORD", "my_secret_password")
 }
 ```
+
+
+The three selection methods replace the whole selector: `with_tag("7.4")`
+clears a previous digest, `with_digest("sha256:...")` removes the tag, and
+`with_tag_and_digest("7.4", "sha256:...")` explicitly supplies both.
+`with_name` changes the repository without clearing the selection. Existing
+`with_tag("7.4@sha256:...")` inputs continue to work.
+
+After a common option returns a request, use `configure_image` to change module
+settings while retaining the request options. For example, with a compatible
+modules release and the `postgres` feature enabled:
+
+```rust
+use testcontainers_modules::{postgres::Postgres, testcontainers::ImageExt};
+
+let request = Postgres::default()
+    .with_tag("17-alpine")
+    .configure_image(|postgres| postgres.with_db_name("integration_tests"));
+```
+
+Use the `testcontainers` re-export from a modules version that includes these
+APIs. See the [migration guide](../migration/image_selection.md) for accessor
+changes and guidance for module authors.

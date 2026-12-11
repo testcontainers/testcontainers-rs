@@ -182,6 +182,9 @@ impl<I: Image> ContainerRequest<I> {
     }
 
     /// Resolves module defaults and request overrides into a complete image reference.
+    ///
+    /// Use this to inspect the effective repository and selector. `image()` exposes
+    /// the underlying module, whose defaults may differ from request overrides.
     pub fn image_reference(&self) -> ImageReference {
         ImageReference::new(
             self.image_name
@@ -193,11 +196,24 @@ impl<I: Image> ContainerRequest<I> {
         )
     }
 
+    /// Formats the effective image reference passed to Docker.
     pub fn descriptor(&self) -> String {
         self.image_reference().to_string()
     }
 
     /// Changes module-specific options while retaining all request overrides.
+    ///
+    /// The closure consumes and returns the same image type. Existing request
+    /// overrides take precedence over defaults changed by the closure.
+    ///
+    /// ```
+    /// use testcontainers::{GenericImage, ImageExt, core::IntoContainerPort};
+    /// let request = GenericImage::new("redis", "7.4")
+    ///     .with_tag("7.4-alpine")
+    ///     .configure_image(|image| image.with_exposed_port(6379.tcp()));
+    /// assert_eq!(request.descriptor(), "redis:7.4-alpine");
+    /// assert_eq!(request.expose_ports(), &[6379.tcp()]);
+    /// ```
     pub fn configure_image(mut self, configure: impl FnOnce(I) -> I) -> Self {
         self.image = configure(self.image);
         self

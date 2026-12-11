@@ -3,8 +3,11 @@ use std::fmt;
 /// Selects image content by tag, digest, or a tag annotated with a digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageSelector {
+    /// A mutable tag, formatted as `repository:tag`.
     Tag(String),
+    /// A digest including its algorithm, formatted as `repository@digest`.
     Digest(String),
+    /// A descriptive tag and authoritative digest, formatted as `repository:tag@digest`.
     TagAndDigest { tag: String, digest: String },
 }
 
@@ -24,6 +27,10 @@ impl ImageSelector {
 }
 
 /// A repository (including an optional registry) and its content selector.
+///
+/// This is a structural representation, not a validated reference. Construction
+/// and formatting do not contact a registry or validate Docker reference syntax.
+/// Docker reports invalid references when the request is pulled or created.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageReference {
     repository: String,
@@ -31,6 +38,7 @@ pub struct ImageReference {
 }
 
 impl ImageReference {
+    /// Combines a repository and selector without normalization or validation.
     pub fn new(repository: impl Into<String>, selector: ImageSelector) -> Self {
         Self {
             repository: repository.into(),
@@ -38,9 +46,11 @@ impl ImageReference {
         }
     }
 
+    /// Repository path, including any explicit registry and port.
     pub fn repository(&self) -> &str {
         &self.repository
     }
+    /// The complete content selection.
     pub fn selector(&self) -> &ImageSelector {
         &self.selector
     }

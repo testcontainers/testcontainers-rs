@@ -35,7 +35,7 @@ pub trait Image
 where
     Self: Sized + Sync + Send,
 {
-    /// The name of the docker image to pull from the Docker Hub registry.
+    /// Repository of the image, including any explicit registry and port.
     fn name(&self) -> &str;
 
     /// Implementations are encouraged to include a tag that will not change (i.e. NOT latest)
@@ -44,12 +44,15 @@ where
     ///
     /// Legacy accessor used by the default [`Image::selector`]. For images overriding
     /// `selector()`, use that method to determine the effective image selection.
+    /// The default is `latest`; supply an explicit selector or tag for reproducibility.
     fn tag(&self) -> &str {
         "latest"
     }
 
     /// Default content selection. Override this for digest-only images.
-    /// Existing implementations of `tag()` retain their previous behavior.
+    /// Existing implementations of `tag()` retain their previous behavior, including
+    /// legacy `tag@digest` strings. A request selection override replaces this entire
+    /// value; its repository override is independent.
     fn selector(&self) -> ImageSelector {
         ImageSelector::from_tag(self.tag())
     }

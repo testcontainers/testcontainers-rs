@@ -13,7 +13,9 @@ use testcontainers::{
 let _container = GenericImage::new("redis", "7.2.4")
     .with_exposed_port(6379.tcp())
     .with_env_var("DEBUG", "1")
-    .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
+    .configure_image(|image| {
+        image.with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
+    })
     .start()
     .await
     .unwrap();
@@ -38,7 +40,7 @@ Before rolling your own, check the community modules that already package popula
 
 ```rust
 use testcontainers::{
-    core::{ContainerPort, WaitFor},
+    core::{ContainerPort, ImageSelector, WaitFor},
     runners::AsyncRunner,
     Image,
 };
@@ -61,8 +63,8 @@ impl Image for RedisImage {
         "redis"
     }
 
-    fn tag(&self) -> &str {
-        "7.2.4"
+    fn selector(&self) -> ImageSelector {
+        ImageSelector::Tag("7.2.4".into())
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {
@@ -97,7 +99,7 @@ let image = GenericImage::new("testcontainers/helloworld", "1.3.0")
 [community-modules]: ../quickstart/community_modules.md
 [community-modules-repo]: https://github.com/testcontainers/testcontainers-rs-modules-community
 
-### Selecting image content
+## Selecting image content
 
 An image can be selected by tag, by digest alone, or by tag and digest together:
 
@@ -123,7 +125,7 @@ remains with Docker, so malformed legacy inputs are not silently repaired.
 Existing `Image::tag` implementations continue to work; digest-only modules can
 implement `Image::selector` without implementing `tag`.
 
-### Configuring a module after request options
+## Configuring a module after request options
 
 Common options return a `ContainerRequest<I>`. Use `configure_image` to change the
 underlying module without losing the request's image overrides, environment,
@@ -140,3 +142,6 @@ let request = GenericImage::new("redis", "7.4")
 
 The closure transforms the same module type. Request overrides continue to take
 precedence over any defaults changed by the closure.
+
+For compatibility details and before/after examples, see the
+[image-selection migration guide](../migration/image_selection.md).

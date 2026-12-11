@@ -5,7 +5,7 @@ up and manage the dependencies life cycle via Docker.
 
 ## 1. System requirements
 
-Please read the [system requirements](../system_requirements/) page before you start.
+Please read the [system requirements](../system_requirements/docker.md) page before you start.
 
 ## 2. Install _Testcontainers for Rust_
 
@@ -40,7 +40,11 @@ async fn test_redis() {
 
 Here we use the `GenericImage` struct to create a Redis container.
 
-* `GenericImage::new` accepts the image name and tag.
+* `GenericImage::new` accepts the repository and tag, including legacy `tag@digest` inputs.
+* `GenericImage::new_with_selector` supports tag, digest-only, and tag+digest selections without a placeholder tag.
+* Common options return a request; use `configure_image` to call image-specific setters afterwards.
+  See [image selection](../features/creating_container.md#selecting-image-content) and the
+  [migration guide](../migration/image_selection.md).
 * `with_exposed_port` adds a port to be exposed from the container (can be called multiple times).
 * `with_wait_for` allows to pass conditions (`WaitFor`) of container readiness. It
   is important to get this set because it helps to know when the container is
