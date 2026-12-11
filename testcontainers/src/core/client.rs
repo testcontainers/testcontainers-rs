@@ -20,7 +20,7 @@ use bollard::{
     },
     Docker,
 };
-use ferroid::{base32::Base32UlidExt, id::ULID};
+use ferroid::{base32::Base32Ext, id::ULID};
 use futures::{pin_mut, StreamExt, TryStreamExt};
 use tokio::{
     io::AsyncRead,
@@ -701,6 +701,10 @@ impl Client {
     }
 
     pub(crate) async fn docker_hostname(&self) -> Result<url::Host, ClientError> {
+        if let Some(host) = self.config.host_override() {
+            return Ok(host.clone());
+        }
+
         let docker_host = &self.config.docker_host();
         let docker_host_url = Url::from_str(docker_host)
             .map_err(|e| ConfigurationError::InvalidDockerHost(e.to_string()))?;
