@@ -18,7 +18,6 @@ use crate::{
         env,
         error::{Result, WaitContainerError},
         mounts::{AccessMode, Mount, MountType},
-        network::Network,
         CgroupnsMode, ContainerState,
     },
     ContainerAsync, ContainerRequest, Image,
@@ -136,6 +135,10 @@ where
     async fn start(self) -> Result<ContainerAsync<I>> {
         #[allow(unused_mut)]
         let mut container_req = self.into();
+        container_req
+            .networks
+            .validate()
+            .map_err(ClientError::from)?;
 
         #[cfg(feature = "host-port-exposure")]
         let host_port_exposure = HostPortExposure::setup(&mut container_req).await?;
@@ -202,21 +205,21 @@ where
                 if let Some(container_info) = client
                     .get_container(
                         container_req.container_name().as_deref(),
-                        container_req.network().as_deref(),
+                        container_req.network(),
                         &lookup_labels,
                     )
                     .await?
                 {
+                    container_req
+                        .networks
+                        .verify_reuse(&client, &container_info.id)
+                        .await?;
                     // Check if container is running, and start it if not
                     if !container_info.is_running {
                         client.start_container(&container_info.id).await?;
                     }
 
-                    let network = if let Some(network) = container_req.network() {
-                        Network::new(network, client.clone()).await?
-                    } else {
-                        None
-                    };
+                    let network = container_req.networks.resolve(&client).await?;
 
                     return Ok(ContainerAsync::construct(
                         container_info.id,
@@ -262,16 +265,8 @@ where
             });
         }
 
-        // create network and add it to container creation
-        let network = if let Some(network) = container_req.network() {
-            config.host_config = config.host_config.map(|mut host_config| {
-                host_config.network_mode = Some(network.to_string());
-                host_config
-            });
-            Network::new(network, client.clone()).await?
-        } else {
-            None
-        };
+        let network = container_req.networks.resolve(&client).await?;
+        container_req.networks.configure_primary(&mut config);
 
         let mut options_builder: Option<CreateContainerOptionsBuilder> = None;
 
@@ -320,7 +315,6 @@ where
 
         let is_container_networked = container_req
             .network()
-            .as_ref()
             .map(|network| network.starts_with("container:"))
             .unwrap_or(false);
 
@@ -432,6 +426,10 @@ where
 
         // removes the container again if starting it fails or times out
         let mut guard = CreatedContainerGuard::new(container_id.clone(), client.clone());
+        container_req
+            .networks
+            .connect_remaining(&client, &container_id)
+            .await?;
 
         let copy_to_sources: Vec<&CopyToContainer> = container_req.copy_to_sources().collect();
 

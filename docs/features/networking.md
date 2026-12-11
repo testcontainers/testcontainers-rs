@@ -1,9 +1,91 @@
 # Networking
 
-Testcontainers for Rust includes several helpers to connect containers with the outside world. This page covers two complementary workflows:
+Testcontainers for Rust includes helpers for communication between containers and with the host. This page covers three workflows:
 
+- connecting containers to networks with per-network aliases;
 - mapping container ports to the host so your test code can reach services inside the container;
 - exposing host ports inside a container so the container can call back into services running on your machine.
+
+## Connecting containers with network aliases
+
+An alias is a name for one container on one network. It is independent of the
+container's global name and hostname. Different test networks can use the same
+aliases without sharing the same Docker container names.
+
+Configure attachments with a network name, a `(name, aliases)` tuple, or a
+`NetworkAttachment` value:
+
+```rust
+use testcontainers::{GenericImage, ImageExt, NetworkAttachment};
+
+let request = GenericImage::new("postgres", "17-alpine")
+    .with_network(("backend", ["database", "postgres"]))
+    .add_network(NetworkAttachment::new("monitoring").with_alias("database-metrics"));
+assert_eq!(request.networks().len(), 2);
+```
+
+| Method | Effect |
+| --- | --- |
+| `with_network(attachment)` | Replaces the complete list with this attachment |
+| `with_networks(attachments)` | Replaces the complete list; duplicate names merge their aliases |
+| `add_network(attachment)` | Adds a network or extends the aliases of an existing attachment |
+
+Aliases are deduplicated by their exact string value. Adding a plain network name
+does not clear aliases already configured for it. Different containers have their
+own attachment configurations even when they use the same network name. Cloning
+an attachment intentionally copies its aliases; sharing a name does not.
+
+To replace the list, including aliases:
+
+```rust
+use testcontainers::{GenericImage, ImageExt, NetworkAttachment};
+
+let request = GenericImage::new("alpine", "3")
+    .with_network(("old-network", ["old-alias"]))
+    .with_networks([("backend", ["api"]), ("monitoring", ["metrics"])]);
+assert_eq!(request.networks()[0].name(), "backend");
+let default_networking = request.with_networks(Vec::<NetworkAttachment>::new());
+assert!(default_networking.networks().is_empty());
+```
+
+An empty list uses Docker default networking; it does not disable networking.
+Legacy modes `default`, `bridge`, `host`, `none`, and `container:<name-or-id>`
+remain available through `with_network`. They must be used alone and without
+aliases. `none` disables networking. Invalid combinations fail before Docker
+startup. `with_hostname` does not implicitly add network aliases. Alias support
+for other network drivers is ultimately determined by Docker.
+
+### Creation and cleanup
+
+Building a request does not contact Docker. At startup, named networks are created
+if absent. Networks already created outside this library remain externally owned
+and are never removed by these attachments. Each container retains guards for
+all library-managed networks until it is dropped or removed. Shared networks
+remain while another managed container is using them.
+
+The primary attachment is configured at container creation; additional networks
+are connected before the container starts or readiness checks run. This also
+works with Docker versions that accept only one endpoint in the create request.
+If creation, connection, copying, or startup fails, the existing cleanup guard
+removes the created container; managed network guards are released afterwards.
+`TESTCONTAINERS_COMMAND=keep` preserves resources as usual.
+
+For `host-port-exposure`, the SSH sidecar uses the first configured network; the
+application can have additional attachments. The existing restrictions on host
+and container-sharing modes still apply.
+
+### Reusable containers
+
+Reuse searches by the existing identity and first requested network. Before
+restarting or returning a matched container, the library checks that it is on
+every requested named network and has every explicitly requested alias. Extra
+networks and aliases are allowed. Missing networks or aliases produce
+`ClientError::NetworkReuse`; the library neither reconnects nor replaces the
+existing container. Remove it or choose a different reuse identity to change
+these settings. No network resources are created for a rejected reuse request.
+
+See the [release migration guide](../migration/0.28-to-next.md#network-attachments)
+for signature changes and generic wrappers.
 
 ## Exposing Container Ports to the Host
 

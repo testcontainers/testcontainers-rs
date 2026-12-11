@@ -94,6 +94,7 @@ pub use crate::core::{
     copy::{CopyDataSource, CopyTargetOptions, CopyToContainer, CopyToContainerError},
     error::TestcontainersError,
     BuildableImage, ContainerAsync, ContainerRequest, Healthcheck, Image, ImageExt,
+    NetworkAttachment,
 };
 
 #[cfg(feature = "watchdog")]

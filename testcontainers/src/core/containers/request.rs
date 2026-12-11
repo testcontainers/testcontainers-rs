@@ -31,7 +31,7 @@ pub struct ContainerRequest<I: Image> {
     pub(crate) image_selection: Option<ImageSelection>,
     pub(crate) container_name: Option<String>,
     pub(crate) platform: Option<String>,
-    pub(crate) network: Option<String>,
+    pub(crate) networks: crate::core::network::NetworkAttachments,
     pub(crate) hostname: Option<String>,
     pub(crate) labels: BTreeMap<String, String>,
     pub(crate) env_vars: BTreeMap<String, String>,
@@ -92,8 +92,14 @@ impl<I: Image> ContainerRequest<I> {
         &self.image
     }
 
-    pub fn network(&self) -> &Option<String> {
-        &self.network
+    /// The first configured network or mode. Use `networks()` for the complete list.
+    pub fn network(&self) -> Option<&str> {
+        self.networks.first_name()
+    }
+
+    /// All requested attachments, in insertion order.
+    pub fn networks(&self) -> &[crate::core::NetworkAttachment] {
+        self.networks.as_slice()
     }
 
     pub fn labels(&self) -> &BTreeMap<String, String> {
@@ -296,7 +302,7 @@ impl<I: Image> From<I> for ContainerRequest<I> {
             image_selection: None,
             container_name: None,
             platform: None,
-            network: None,
+            networks: Default::default(),
             hostname: None,
             labels: BTreeMap::from([
                 ("org.testcontainers".to_string(), "true".to_string()),
@@ -364,7 +370,7 @@ impl<I: Image + Debug> Debug for ContainerRequest<I> {
             .field("image_selection", &self.image_selection)
             .field("container_name", &self.container_name)
             .field("platform", &self.platform)
-            .field("network", &self.network)
+            .field("networks", &self.networks)
             .field("hostname", &self.hostname)
             .field("labels", &self.labels)
             .field("env_vars", &self.env_vars)

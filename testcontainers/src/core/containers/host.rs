@@ -141,7 +141,7 @@ fn prepare_host_exposure<I: Image>(
         ));
     }
 
-    let network = container_req.network().clone();
+    let network = container_req.network().map(str::to_owned);
     if let Some(network_name) = network.as_deref() {
         if network_name == "host" {
             return Err(other_error(
