@@ -15,7 +15,7 @@ use crate::{
     core::{
         copy::CopyToContainer, healthcheck::Healthcheck, logs::consumer::LogConsumer,
         mounts::Mount, ports::ContainerPort, ContainerState, ExecCommand, ImageReference,
-        ImageSelector, WaitFor,
+        ImageSelection, WaitFor,
     },
     Image, TestcontainersError,
 };
@@ -28,7 +28,7 @@ pub struct ContainerRequest<I: Image> {
     pub(crate) image: I,
     pub(crate) overridden_cmd: Vec<String>,
     pub(crate) image_name: Option<String>,
-    pub(crate) image_selector: Option<ImageSelector>,
+    pub(crate) image_selection: Option<ImageSelection>,
     pub(crate) container_name: Option<String>,
     pub(crate) platform: Option<String>,
     pub(crate) network: Option<String>,
@@ -183,16 +183,16 @@ impl<I: Image> ContainerRequest<I> {
 
     /// Resolves module defaults and request overrides into a complete image reference.
     ///
-    /// Use this to inspect the effective repository and selector. `image()` exposes
+    /// Use this to inspect the effective repository and selection. `image()` exposes
     /// the underlying module, whose defaults may differ from request overrides.
     pub fn image_reference(&self) -> ImageReference {
         ImageReference::new(
             self.image_name
                 .as_deref()
                 .unwrap_or_else(|| self.image.name()),
-            self.image_selector
+            self.image_selection
                 .clone()
-                .unwrap_or_else(|| self.image.selector()),
+                .unwrap_or_else(|| self.image.image_selection()),
         )
     }
 
@@ -293,7 +293,7 @@ impl<I: Image> From<I> for ContainerRequest<I> {
             image,
             overridden_cmd: Vec::new(),
             image_name: None,
-            image_selector: None,
+            image_selection: None,
             container_name: None,
             platform: None,
             network: None,
@@ -361,7 +361,7 @@ impl<I: Image + Debug> Debug for ContainerRequest<I> {
         repr.field("image", &self.image)
             .field("overridden_cmd", &self.overridden_cmd)
             .field("image_name", &self.image_name)
-            .field("image_selector", &self.image_selector)
+            .field("image_selection", &self.image_selection)
             .field("container_name", &self.container_name)
             .field("platform", &self.platform)
             .field("network", &self.network)

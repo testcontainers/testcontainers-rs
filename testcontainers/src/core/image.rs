@@ -18,7 +18,7 @@ use crate::{
 };
 
 mod reference;
-pub use reference::{ImageReference, ImageSelector};
+pub use reference::{ImageReference, ImageSelection};
 
 mod exec;
 mod image_ext;
@@ -45,13 +45,13 @@ where
     ///
     /// ```compile_fail,E0046
     /// use testcontainers::{Image, core::WaitFor};
-    /// struct MissingSelector;
-    /// impl Image for MissingSelector {
+    /// struct MissingSelection;
+    /// impl Image for MissingSelection {
     ///     fn name(&self) -> &str { "redis" }
     ///     fn ready_conditions(&self) -> Vec<WaitFor> { vec![] }
     /// }
     /// ```
-    fn selector(&self) -> ImageSelector;
+    fn image_selection(&self) -> ImageSelection;
 
     /// Returns a list of conditions that need to be met before a started container is considered ready.
     ///

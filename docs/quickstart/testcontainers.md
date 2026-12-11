@@ -41,7 +41,7 @@ async fn test_redis() {
 Here we use the `GenericImage` struct to create a Redis container.
 
 * `GenericImage::new` accepts the repository and tag, including legacy `tag@digest` inputs.
-* `GenericImage::new_with_selector` supports tag, digest-only, and tag+digest selections without a placeholder tag.
+* `GenericImage::new_with_selection` supports tag, digest-only, and tag+digest selections without a placeholder tag.
 * Common options return a request; use `configure_image` to call image-specific setters afterwards.
   See [image selection](../features/creating_container.md#selecting-image-content) and the
   [migration guide](../migration/image_selection.md).

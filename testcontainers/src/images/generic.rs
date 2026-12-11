@@ -1,5 +1,5 @@
 use crate::{
-    core::{ports::ContainerPort, ImageSelector, WaitFor},
+    core::{ports::ContainerPort, ImageSelection, WaitFor},
     Image,
 };
 
@@ -11,7 +11,7 @@ use crate::{
 /// [`ContainerRequest::configure_image`](crate::ContainerRequest::configure_image)
 /// to continue configuring the image after creating a request.
 ///
-/// [`Image::selector`] exposes the full content selection, including digest-only
+/// [`Image::image_selection`] exposes the full content selection, including digest-only
 /// and tag+digest references. There is no separate tag accessor.
 ///
 /// For example:
@@ -49,7 +49,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct GenericImage {
     name: String,
-    selector: ImageSelector,
+    selection: ImageSelection,
     wait_for: Vec<WaitFor>,
     entrypoint: Option<String>,
     exposed_ports: Vec<ContainerPort>,
@@ -58,26 +58,26 @@ pub struct GenericImage {
 impl GenericImage {
     /// Creates an image from a repository and tag. Legacy `tag@digest` inputs
     /// retain the same Docker reference. To avoid a tag entirely, use
-    /// [`GenericImage::new_with_selector`].
+    /// [`GenericImage::new_with_selection`].
     pub fn new<S: Into<String>>(name: S, tag: S) -> GenericImage {
-        Self::new_with_selector(name, ImageSelector::from_tag(tag))
+        Self::new_with_selection(name, ImageSelection::from_tag(tag))
     }
 
     /// Creates an image selected by tag, digest, or both.
     ///
     /// ```
-    /// use testcontainers::{GenericImage, Image, core::ImageSelector};
-    /// let image = GenericImage::new_with_selector(
-    ///     "redis", ImageSelector::Digest("sha256:example".into()),
+    /// use testcontainers::{GenericImage, Image, core::ImageSelection};
+    /// let image = GenericImage::new_with_selection(
+    ///     "redis", ImageSelection::Digest("sha256:example".into()),
     /// );
-    /// assert_eq!(image.selector(), ImageSelector::Digest("sha256:example".into()));
+    /// assert_eq!(image.image_selection(), ImageSelection::Digest("sha256:example".into()));
     /// ```
     /// Replace the illustrative digest with a registry digest before starting.
     /// Docker validates references at pull/create time.
-    pub fn new_with_selector(name: impl Into<String>, selector: ImageSelector) -> Self {
+    pub fn new_with_selection(name: impl Into<String>, selection: ImageSelection) -> Self {
         Self {
             name: name.into(),
-            selector,
+            selection,
             wait_for: Vec::new(),
             entrypoint: None,
             exposed_ports: Vec::new(),
@@ -105,8 +105,8 @@ impl Image for GenericImage {
         &self.name
     }
 
-    fn selector(&self) -> ImageSelector {
-        self.selector.clone()
+    fn image_selection(&self) -> ImageSelection {
+        self.selection.clone()
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {

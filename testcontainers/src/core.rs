@@ -11,7 +11,7 @@ pub use self::{
         CopyToContainerCollection, CopyToContainerError,
     },
     healthcheck::Healthcheck,
-    image::{ContainerState, ExecCommand, Image, ImageExt, ImageReference, ImageSelector},
+    image::{ContainerState, ExecCommand, Image, ImageExt, ImageReference, ImageSelection},
     mounts::{AccessMode, Mount, MountTmpfsOptions, MountType},
     ports::{ContainerPort, IntoContainerPort},
     wait::{cmd_wait::CmdWaitFor, WaitFor},

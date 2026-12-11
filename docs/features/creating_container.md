@@ -40,7 +40,7 @@ Before rolling your own, check the community modules that already package popula
 
 ```rust
 use testcontainers::{
-    core::{ContainerPort, ImageSelector, WaitFor},
+    core::{ContainerPort, ImageSelection, WaitFor},
     runners::AsyncRunner,
     Image,
 };
@@ -63,8 +63,8 @@ impl Image for RedisImage {
         "redis"
     }
 
-    fn selector(&self) -> ImageSelector {
-        ImageSelector::Tag("7.2.4".into())
+    fn image_selection(&self) -> ImageSelection {
+        ImageSelection::Tag("7.2.4".into())
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {
@@ -104,27 +104,27 @@ let image = GenericImage::new("testcontainers/helloworld", "1.3.0")
 An image can be selected by tag, by digest alone, or by tag and digest together:
 
 ```rust,no_run
-use testcontainers::{GenericImage, ImageExt, core::ImageSelector};
+use testcontainers::{GenericImage, ImageExt, core::ImageSelection};
 
 let by_tag = GenericImage::new("redis", "7.4");
-let by_digest = GenericImage::new_with_selector(
+let by_digest = GenericImage::new_with_selection(
     "redis",
-    ImageSelector::Digest("sha256:<digest>".into()),
+    ImageSelection::Digest("sha256:<digest>".into()),
 );
 let annotated = by_tag.with_tag_and_digest("7.4", "sha256:<digest>");
 ```
 
-`with_tag`, `with_digest`, and `with_tag_and_digest` replace the whole selector.
-`with_name` changes only the repository, retaining the selector. When both a tag
+`with_tag`, `with_digest`, and `with_tag_and_digest` replace the whole selection.
+`with_name` changes only the repository, retaining the selection. When both a tag
 and digest are present, the digest selects the content. A manifest-list digest
 still allows Docker to select the requested platform.
 
 Existing `tag@digest` inputs to `GenericImage::new`, `with_tag`, and
-`ImageSelector::from_tag` retain their original string representation. Reference validation
+`ImageSelection::from_tag` retain their original string representation. Reference validation
 remains with Docker, so malformed legacy inputs are not silently repaired.
-Every module implements `Image::selector`; the former `Image::tag` method is
+Every module implements `Image::image_selection`; the former `Image::tag` method is
 removed. Modules migrating composite tag defaults can use
-`ImageSelector::from_tag` in their selector implementation.
+`ImageSelection::from_tag` in their selection implementation.
 
 ## Configuring a module after request options
 

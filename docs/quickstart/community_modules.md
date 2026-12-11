@@ -61,7 +61,7 @@ fn create_redis() -> ContainerRequest<Redis> {
 ```
 
 
-The three selection methods replace the whole selector: `with_tag("7.4")`
+The three selection methods replace the whole selection: `with_tag("7.4")`
 clears a previous digest, `with_digest("sha256:...")` removes the tag, and
 `with_tag_and_digest("7.4", "sha256:...")` explicitly supplies both.
 `with_name` changes the repository without clearing the selection. Existing

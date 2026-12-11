@@ -27,8 +27,8 @@ impl Image for DockerCli {
         IMAGE_NAME
     }
 
-    fn selector(&self) -> crate::core::ImageSelector {
-        crate::core::ImageSelector::from_tag(IMAGE_TAG)
+    fn image_selection(&self) -> crate::core::ImageSelection {
+        crate::core::ImageSelection::from_tag(IMAGE_TAG)
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {

@@ -1,6 +1,6 @@
 # Migrating image selection
 
-This guide describes the API introduced by the image-selector refactoring. Use a
+This guide describes the API introduced by the image-selection refactoring. Use a
 release containing these APIs; when using community modules, their re-exported
 `testcontainers` dependency must also contain this change.
 
@@ -8,13 +8,13 @@ release containing these APIs; when using community modules, their re-exported
 
 | Area | Previous behavior | New behavior |
 | --- | --- | --- |
-| Image defaults | `Image::name()` and required `Image::tag()` | `name()` and required `selector()`; `tag()` is removed |
-| Default tag | Every implementation supplied `tag()` | Every implementation must explicitly supply `selector()`; no implicit `latest` |
-| Digest-only selection | Required embedding a digest in a tag string | `ImageSelector::Digest` or `with_digest()` |
+| Image defaults | `Image::name()` and required `Image::tag()` | `name()` and required `image_selection()`; `tag()` is removed |
+| Default tag | Every implementation supplied `tag()` | Every implementation must explicitly supply `image_selection()`; no implicit `latest` |
+| Digest-only selection | Required embedding a digest in a tag string | `ImageSelection::Digest` or `with_digest()` |
 | Tag and digest | A string such as `7.4@sha256:...` | The same string still works; typed `TagAndDigest` and `with_tag_and_digest()` are also available |
-| Overrides | Request stored a tag override | Request stores one whole selector override; the last selection setter wins |
-| Repository override | `with_name()` | Still changes only the repository, preserving the complete selector |
-| `GenericImage::tag()` | Returned the constructor's entire tag argument | Removed; inspect `selector()` instead |
+| Overrides | Request stored a tag override | Request stores one whole selection override; the last selection setter wins |
+| Repository override | `with_name()` | Still changes only the repository, preserving the complete selection |
+| `GenericImage::tag()` | Returned the constructor's entire tag argument | Removed; inspect `image_selection()` instead |
 | Module configuration after request setters | Configure the module first or add a module-specific workaround | `ContainerRequest::configure_image` transforms the module and retains request overrides |
 
 ## Existing callers
@@ -39,11 +39,11 @@ references; constructors neither validate nor normalize their strings.
 To select by digest without a tag:
 
 ```rust
-use testcontainers::{GenericImage, core::ImageSelector};
+use testcontainers::{GenericImage, core::ImageSelection};
 
-let image = GenericImage::new_with_selector(
+let image = GenericImage::new_with_selection(
     "redis",
-    ImageSelector::Digest("sha256:example".into()),
+    ImageSelection::Digest("sha256:example".into()),
 );
 ```
 
@@ -71,16 +71,16 @@ remove the old container when changing its image.
 
 All calls to `Image::tag()`, including `GenericImage::tag()`, must migrate.
 Code that expects a tag on every image must handle digest-only selection.
-Use `Image::selector()` to read an image's default selection. For a request,
+Use `Image::image_selection()` to read an image's default selection. For a request,
 use `image_reference()` or `descriptor()` to include overrides:
 
 ```rust
-use testcontainers::{GenericImage, ImageExt, core::ImageSelector};
+use testcontainers::{GenericImage, ImageExt, core::ImageSelection};
 
 let request = GenericImage::new("redis", "7.4").with_digest("sha256:example");
 let reference = request.image_reference();
 assert_eq!(reference.repository(), "redis");
-assert_eq!(reference.selector(), &ImageSelector::Digest("sha256:example".into()));
+assert_eq!(reference.selection(), &ImageSelection::Digest("sha256:example".into()));
 assert_eq!(request.descriptor(), "redis@sha256:example");
 ```
 
@@ -90,32 +90,32 @@ selection. Likewise, `container.image()` exposes module defaults. Inspect the re
 ## Module authors
 
 Every `Image` implementation must replace `fn tag(&self) -> &str` with
-`fn selector(&self) -> ImageSelector`. Keep `name()` unchanged. For example,
+`fn image_selection(&self) -> ImageSelection`. Keep `name()` unchanged. For example,
 replace a method returning `TAG` with:
 
 ```rust
-# use testcontainers::core::ImageSelector;
+# use testcontainers::core::ImageSelection;
 # const TAG: &str = "7.4";
 # struct Example;
 # impl Example {
-fn selector(&self) -> ImageSelector {
-    ImageSelector::from_tag(TAG)
+fn image_selection(&self) -> ImageSelection {
+    ImageSelection::from_tag(TAG)
 }
 # }
 ```
 
 `from_tag` preserves existing `tag@digest` defaults, including dynamic strings.
-For a plain tag, `ImageSelector::Tag(TAG.into())` is also available. Digest-only
+For a plain tag, `ImageSelection::Tag(TAG.into())` is also available. Digest-only
 modules explicitly return `Digest` and supply no placeholder tag:
 
 ```rust
-use testcontainers::{Image, core::{ImageSelector, WaitFor}};
+use testcontainers::{Image, core::{ImageSelection, WaitFor}};
 
 struct Redis;
 impl Image for Redis {
     fn name(&self) -> &str { "redis" }
-    fn selector(&self) -> ImageSelector {
-        ImageSelector::Digest("sha256:example".into())
+    fn image_selection(&self) -> ImageSelection {
+        ImageSelection::Digest("sha256:example".into())
     }
     fn ready_conditions(&self) -> Vec<WaitFor> { vec![] }
 }

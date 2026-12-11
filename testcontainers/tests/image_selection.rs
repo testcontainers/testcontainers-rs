@@ -1,5 +1,5 @@
 use testcontainers::{
-    core::{ImageSelector, WaitFor},
+    core::{ImageSelection, WaitFor},
     GenericImage, Image, ImageExt,
 };
 
@@ -8,8 +8,8 @@ impl Image for Pinned {
     fn name(&self) -> &str {
         "example"
     }
-    fn selector(&self) -> ImageSelector {
-        ImageSelector::Digest("sha256:abc".into())
+    fn image_selection(&self) -> ImageSelection {
+        ImageSelection::Digest("sha256:abc".into())
     }
     fn ready_conditions(&self) -> Vec<WaitFor> {
         vec![]
@@ -53,7 +53,7 @@ fn legacy_tag_strings_round_trip_without_normalization() {
 #[test]
 fn digest_only_generic_image_needs_no_tag() {
     let image =
-        GenericImage::new_with_selector("example", ImageSelector::Digest("sha256:abc".into()));
+        GenericImage::new_with_selection("example", ImageSelection::Digest("sha256:abc".into()));
     assert_eq!(
         image.with_name("mirror/example").descriptor(),
         "mirror/example@sha256:abc"
@@ -93,14 +93,14 @@ async fn docker_runs_digest_only_and_tag_annotated_digest() -> anyhow::Result<()
         .and_then(|r| r.first())
         .expect("pulled image has a digest");
     let (_, digest) = reference.split_once('@').expect("repository digest");
-    for selector in [
-        ImageSelector::Digest(digest.into()),
-        ImageSelector::TagAndDigest {
+    for selection in [
+        ImageSelection::Digest(digest.into()),
+        ImageSelection::TagAndDigest {
             tag: "deliberately-not-a-real-tag".into(),
             digest: digest.into(),
         },
     ] {
-        let container = GenericImage::new_with_selector("alpine", selector)
+        let container = GenericImage::new_with_selection("alpine", selection)
             .with_cmd(["sleep", "60"])
             .start()
             .await?;
@@ -111,14 +111,14 @@ async fn docker_runs_digest_only_and_tag_annotated_digest() -> anyhow::Result<()
 }
 
 #[test]
-fn module_selector_preserves_composite_tag_input() {
+fn module_selection_preserves_composite_tag_input() {
     struct Legacy;
     impl Image for Legacy {
         fn name(&self) -> &str {
             "example"
         }
-        fn selector(&self) -> testcontainers::core::ImageSelector {
-            testcontainers::core::ImageSelector::from_tag("1@sha256:abc")
+        fn image_selection(&self) -> testcontainers::core::ImageSelection {
+            testcontainers::core::ImageSelection::from_tag("1@sha256:abc")
         }
         fn ready_conditions(&self) -> Vec<WaitFor> {
             vec![]

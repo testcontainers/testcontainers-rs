@@ -142,8 +142,8 @@ mod tests {
             "testcontainers/helloworld"
         }
 
-        fn selector(&self) -> crate::core::ImageSelector {
-            crate::core::ImageSelector::from_tag("1.3.0")
+        fn image_selection(&self) -> crate::core::ImageSelection {
+            crate::core::ImageSelection::from_tag("1.3.0")
         }
 
         fn ready_conditions(&self) -> Vec<WaitFor> {
