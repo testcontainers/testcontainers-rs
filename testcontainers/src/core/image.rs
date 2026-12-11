@@ -38,24 +38,20 @@ where
     /// Repository of the image, including any explicit registry and port.
     fn name(&self) -> &str;
 
-    /// Implementations are encouraged to include a tag that will not change (i.e. NOT latest)
-    /// in order to prevent test code from randomly breaking because the underlying docker
-    /// suddenly changed.
+    /// Default image content selection. Every image must explicitly choose a tag,
+    /// digest, or tag+digest; requests can replace this entire selection.
     ///
-    /// Legacy accessor used by the default [`Image::selector`]. For images overriding
-    /// `selector()`, use that method to determine the effective image selection.
-    /// The default is `latest`; supply an explicit selector or tag for reproducibility.
-    fn tag(&self) -> &str {
-        "latest"
-    }
-
-    /// Default content selection. Override this for digest-only images.
-    /// Existing implementations of `tag()` retain their previous behavior, including
-    /// legacy `tag@digest` strings. A request selection override replaces this entire
-    /// value; its repository override is independent.
-    fn selector(&self) -> ImageSelector {
-        ImageSelector::from_tag(self.tag())
-    }
+    /// There is no implicit `latest` selection:
+    ///
+    /// ```compile_fail,E0046
+    /// use testcontainers::{Image, core::WaitFor};
+    /// struct MissingSelector;
+    /// impl Image for MissingSelector {
+    ///     fn name(&self) -> &str { "redis" }
+    ///     fn ready_conditions(&self) -> Vec<WaitFor> { vec![] }
+    /// }
+    /// ```
+    fn selector(&self) -> ImageSelector;
 
     /// Returns a list of conditions that need to be met before a started container is considered ready.
     ///

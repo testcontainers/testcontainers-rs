@@ -119,11 +119,12 @@ let annotated = by_tag.with_tag_and_digest("7.4", "sha256:<digest>");
 and digest are present, the digest selects the content. A manifest-list digest
 still allows Docker to select the requested platform.
 
-Existing `tag@digest` inputs to `GenericImage::new`, `with_tag`, and the default
-`Image::selector` retain their original string representation. Reference validation
+Existing `tag@digest` inputs to `GenericImage::new`, `with_tag`, and
+`ImageSelector::from_tag` retain their original string representation. Reference validation
 remains with Docker, so malformed legacy inputs are not silently repaired.
-Existing `Image::tag` implementations continue to work; digest-only modules can
-implement `Image::selector` without implementing `tag`.
+Every module implements `Image::selector`; the former `Image::tag` method is
+removed. Modules migrating composite tag defaults can use
+`ImageSelector::from_tag` in their selector implementation.
 
 ## Configuring a module after request options
 

@@ -37,8 +37,8 @@ impl Image for HelloWorld {
         "testcontainers/helloworld"
     }
 
-    fn tag(&self) -> &str {
-        "1.3.0"
+    fn selector(&self) -> testcontainers::core::ImageSelector {
+        testcontainers::core::ImageSelector::from_tag("1.3.0")
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {

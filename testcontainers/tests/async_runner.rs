@@ -25,8 +25,8 @@ impl Image for HelloWorld {
         "hello-world"
     }
 
-    fn tag(&self) -> &str {
-        "latest"
+    fn selector(&self) -> testcontainers::core::ImageSelector {
+        testcontainers::core::ImageSelector::from_tag("latest")
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {

@@ -31,8 +31,8 @@ impl Image for Socat {
         "alpine/socat"
     }
 
-    fn tag(&self) -> &str {
-        "1.8.0.1"
+    fn selector(&self) -> crate::core::ImageSelector {
+        crate::core::ImageSelector::from_tag("1.8.0.1")
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {

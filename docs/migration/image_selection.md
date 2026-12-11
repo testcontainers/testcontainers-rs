@@ -8,13 +8,13 @@ release containing these APIs; when using community modules, their re-exported
 
 | Area | Previous behavior | New behavior |
 | --- | --- | --- |
-| Image defaults | `Image::name()` and required `Image::tag()` | `name()` and canonical `selector()`; existing `tag()` implementations remain supported |
-| Default tag | Every implementation supplied `tag()` | The legacy `tag()` default is `latest`; explicitly implement `selector()` or `tag()` for reproducible defaults |
+| Image defaults | `Image::name()` and required `Image::tag()` | `name()` and required `selector()`; `tag()` is removed |
+| Default tag | Every implementation supplied `tag()` | Every implementation must explicitly supply `selector()`; no implicit `latest` |
 | Digest-only selection | Required embedding a digest in a tag string | `ImageSelector::Digest` or `with_digest()` |
 | Tag and digest | A string such as `7.4@sha256:...` | The same string still works; typed `TagAndDigest` and `with_tag_and_digest()` are also available |
 | Overrides | Request stored a tag override | Request stores one whole selector override; the last selection setter wins |
 | Repository override | `with_name()` | Still changes only the repository, preserving the complete selector |
-| `GenericImage::tag()` | Returned the constructor's entire tag argument | Returns only the tag component, or an empty string for digest-only images |
+| `GenericImage::tag()` | Returned the constructor's entire tag argument | Removed; inspect `selector()` instead |
 | Module configuration after request setters | Configure the module first or add a module-specific workaround | `ContainerRequest::configure_image` transforms the module and retains request overrides |
 
 ## Existing callers
@@ -69,8 +69,8 @@ remove the old container when changing its image.
 
 ## Reading image selection
 
-Code that uses `GenericImage::tag()` to recover a combined `tag@digest` must
-migrate. Code that expects a tag on every image must handle digest-only selection.
+All calls to `Image::tag()`, including `GenericImage::tag()`, must migrate.
+Code that expects a tag on every image must handle digest-only selection.
 Use `Image::selector()` to read an image's default selection. For a request,
 use `image_reference()` or `descriptor()` to include overrides:
 
@@ -85,15 +85,28 @@ assert_eq!(request.descriptor(), "redis@sha256:example");
 ```
 
 `request.image()` still exposes the underlying module, not the effective request
-selection. Likewise, `container.image()` exposes module defaults. Do not use
-`image().tag()` to infer which override was used to start a container.
+selection. Likewise, `container.image()` exposes module defaults. Inspect the request reference rather than module defaults to determine overrides.
 
 ## Module authors
 
-Existing `Image` implementations can keep `name()` and `tag()` unchanged. The
-default `selector()` interprets their tag, including legacy `tag@digest` strings.
-An overridden `selector()` takes precedence over `tag()`. New modules can supply
-only a selector and do not need a placeholder tag:
+Every `Image` implementation must replace `fn tag(&self) -> &str` with
+`fn selector(&self) -> ImageSelector`. Keep `name()` unchanged. For example,
+replace a method returning `TAG` with:
+
+```rust
+# use testcontainers::core::ImageSelector;
+# const TAG: &str = "7.4";
+# struct Example;
+# impl Example {
+fn selector(&self) -> ImageSelector {
+    ImageSelector::from_tag(TAG)
+}
+# }
+```
+
+`from_tag` preserves existing `tag@digest` defaults, including dynamic strings.
+For a plain tag, `ImageSelector::Tag(TAG.into())` is also available. Digest-only
+modules explicitly return `Digest` and supply no placeholder tag:
 
 ```rust
 use testcontainers::{Image, core::{ImageSelector, WaitFor}};
@@ -108,9 +121,8 @@ impl Image for Redis {
 }
 ```
 
-Use `Tag` or `TagAndDigest` instead to declare those defaults. Replacing `tag()`
-with `selector()` is optional in this release. The legacy accessor does not
-reconstruct overridden selections; migrate consumers to the selector API.
+Use `Tag` or `TagAndDigest` instead to declare those defaults. There is no
+compatibility trait method or implicit `latest` fallback in this release.
 
 A module's custom `with_tag()` and tag field can be removed if they only served
 to select the Docker image. Call the common `ImageExt::with_tag()` instead, and

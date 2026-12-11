@@ -111,14 +111,14 @@ async fn docker_runs_digest_only_and_tag_annotated_digest() -> anyhow::Result<()
 }
 
 #[test]
-fn legacy_module_tag_adapter_preserves_digest() {
+fn module_selector_preserves_composite_tag_input() {
     struct Legacy;
     impl Image for Legacy {
         fn name(&self) -> &str {
             "example"
         }
-        fn tag(&self) -> &str {
-            "1@sha256:abc"
+        fn selector(&self) -> testcontainers::core::ImageSelector {
+            testcontainers::core::ImageSelector::from_tag("1@sha256:abc")
         }
         fn ready_conditions(&self) -> Vec<WaitFor> {
             vec![]

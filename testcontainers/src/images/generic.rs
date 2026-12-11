@@ -11,9 +11,8 @@ use crate::{
 /// [`ContainerRequest::configure_image`](crate::ContainerRequest::configure_image)
 /// to continue configuring the image after creating a request.
 ///
-/// [`Image::selector`] exposes the full content selection. The legacy
-/// [`Image::tag`] accessor returns only the tag component for tag+digest images,
-/// and an empty string for digest-only images.
+/// [`Image::selector`] exposes the full content selection, including digest-only
+/// and tag+digest references. There is no separate tag accessor.
 ///
 /// For example:
 ///
@@ -104,13 +103,6 @@ impl GenericImage {
 impl Image for GenericImage {
     fn name(&self) -> &str {
         &self.name
-    }
-
-    fn tag(&self) -> &str {
-        match &self.selector {
-            ImageSelector::Tag(tag) | ImageSelector::TagAndDigest { tag, .. } => tag,
-            ImageSelector::Digest(_) => "",
-        }
     }
 
     fn selector(&self) -> ImageSelector {
