@@ -96,3 +96,47 @@ let image = GenericImage::new("testcontainers/helloworld", "1.3.0")
 
 [community-modules]: ../quickstart/community_modules.md
 [community-modules-repo]: https://github.com/testcontainers/testcontainers-rs-modules-community
+
+### Selecting image content
+
+An image can be selected by tag, by digest alone, or by tag and digest together:
+
+```rust,no_run
+use testcontainers::{GenericImage, ImageExt, core::ImageSelector};
+
+let by_tag = GenericImage::new("redis", "7.4");
+let by_digest = GenericImage::new_with_selector(
+    "redis",
+    ImageSelector::Digest("sha256:<digest>".into()),
+);
+let annotated = by_tag.with_tag_and_digest("7.4", "sha256:<digest>");
+```
+
+`with_tag`, `with_digest`, and `with_tag_and_digest` replace the whole selector.
+`with_name` changes only the repository, retaining the selector. When both a tag
+and digest are present, the digest selects the content. A manifest-list digest
+still allows Docker to select the requested platform.
+
+Existing `tag@digest` inputs to `GenericImage::new`, `with_tag`, and the default
+`Image::selector` retain their original string representation. Reference validation
+remains with Docker, so malformed legacy inputs are not silently repaired.
+Existing `Image::tag` implementations continue to work; digest-only modules can
+implement `Image::selector` without implementing `tag`.
+
+### Configuring a module after request options
+
+Common options return a `ContainerRequest<I>`. Use `configure_image` to change the
+underlying module without losing the request's image overrides, environment,
+network, or other options:
+
+```rust,no_run
+use testcontainers::{GenericImage, ImageExt, core::IntoContainerPort};
+
+let request = GenericImage::new("redis", "7.4")
+    .with_network("test-network")
+    .with_tag("7.4-alpine")
+    .configure_image(|image| image.with_exposed_port(6379.tcp()));
+```
+
+The closure transforms the same module type. Request overrides continue to take
+precedence over any defaults changed by the closure.

@@ -9,7 +9,7 @@ use crate::{
         copy::{CopyDataSource, CopyTargetOptions, CopyToContainer},
         healthcheck::Healthcheck,
         logs::consumer::LogConsumer,
-        CgroupnsMode, ContainerPort, Host, Mount, PortMapping, WaitFor,
+        CgroupnsMode, ContainerPort, Host, ImageSelector, Mount, PortMapping, WaitFor,
     },
     ContainerRequest, Image,
 };
@@ -64,6 +64,16 @@ pub trait ImageExt<I: Image> {
     /// There is no guarantee that the specified tag for an image would result in a
     /// running container. Users of this API are advised to use this at their own risk.
     fn with_tag(self, tag: impl Into<String>) -> ContainerRequest<I>;
+
+    /// Selects immutable image content without requiring a tag.
+    fn with_digest(self, digest: impl Into<String>) -> ContainerRequest<I>;
+
+    /// Selects immutable content while retaining a descriptive tag.
+    fn with_tag_and_digest(
+        self,
+        tag: impl Into<String>,
+        digest: impl Into<String>,
+    ) -> ContainerRequest<I>;
 
     /// Sets the container name.
     fn with_container_name(self, name: impl Into<String>) -> ContainerRequest<I>;
@@ -320,8 +330,29 @@ impl<RI: Into<ContainerRequest<I>>, I: Image> ImageExt<I> for RI {
     fn with_tag(self, tag: impl Into<String>) -> ContainerRequest<I> {
         let container_req = self.into();
         ContainerRequest {
-            image_tag: Some(tag.into()),
+            image_selector: Some(ImageSelector::from_tag(tag)),
             ..container_req
+        }
+    }
+
+    fn with_digest(self, digest: impl Into<String>) -> ContainerRequest<I> {
+        ContainerRequest {
+            image_selector: Some(ImageSelector::Digest(digest.into())),
+            ..self.into()
+        }
+    }
+
+    fn with_tag_and_digest(
+        self,
+        tag: impl Into<String>,
+        digest: impl Into<String>,
+    ) -> ContainerRequest<I> {
+        ContainerRequest {
+            image_selector: Some(ImageSelector::TagAndDigest {
+                tag: tag.into(),
+                digest: digest.into(),
+            }),
+            ..self.into()
         }
     }
 

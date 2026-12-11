@@ -17,6 +17,9 @@ use crate::{
     ContainerAsync, TestcontainersError,
 };
 
+mod reference;
+pub use reference::{ImageReference, ImageSelector};
+
 mod exec;
 mod image_ext;
 
@@ -38,7 +41,18 @@ where
     /// Implementations are encouraged to include a tag that will not change (i.e. NOT latest)
     /// in order to prevent test code from randomly breaking because the underlying docker
     /// suddenly changed.
-    fn tag(&self) -> &str;
+    ///
+    /// Legacy accessor used by the default [`Image::selector`]. For images overriding
+    /// `selector()`, use that method to determine the effective image selection.
+    fn tag(&self) -> &str {
+        "latest"
+    }
+
+    /// Default content selection. Override this for digest-only images.
+    /// Existing implementations of `tag()` retain their previous behavior.
+    fn selector(&self) -> ImageSelector {
+        ImageSelector::from_tag(self.tag())
+    }
 
     /// Returns a list of conditions that need to be met before a started container is considered ready.
     ///

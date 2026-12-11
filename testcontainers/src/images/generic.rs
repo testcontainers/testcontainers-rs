@@ -1,5 +1,5 @@
 use crate::{
-    core::{ports::ContainerPort, WaitFor},
+    core::{ports::ContainerPort, ImageSelector, WaitFor},
     Image,
 };
 
@@ -45,7 +45,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct GenericImage {
     name: String,
-    tag: String,
+    selector: ImageSelector,
     wait_for: Vec<WaitFor>,
     entrypoint: Option<String>,
     exposed_ports: Vec<ContainerPort>,
@@ -53,9 +53,14 @@ pub struct GenericImage {
 
 impl GenericImage {
     pub fn new<S: Into<String>>(name: S, tag: S) -> GenericImage {
+        Self::new_with_selector(name, ImageSelector::from_tag(tag))
+    }
+
+    /// Creates an image selected by tag, digest, or both.
+    pub fn new_with_selector(name: impl Into<String>, selector: ImageSelector) -> Self {
         Self {
             name: name.into(),
-            tag: tag.into(),
+            selector,
             wait_for: Vec::new(),
             entrypoint: None,
             exposed_ports: Vec::new(),
@@ -84,7 +89,14 @@ impl Image for GenericImage {
     }
 
     fn tag(&self) -> &str {
-        &self.tag
+        match &self.selector {
+            ImageSelector::Tag(tag) | ImageSelector::TagAndDigest { tag, .. } => tag,
+            ImageSelector::Digest(_) => "",
+        }
+    }
+
+    fn selector(&self) -> ImageSelector {
+        self.selector.clone()
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {
