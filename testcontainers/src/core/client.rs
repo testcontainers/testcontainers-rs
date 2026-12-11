@@ -483,16 +483,32 @@ impl Client {
         const READ_CHUNK: usize = 8 * 1024;
         let (header_reader, mut header_writer) = tokio::io::duplex(READ_CHUNK);
         let mut parser = tokio::task::spawn_blocking(move || {
-            let mut bridge = SyncIoBridge::new(header_reader);
-            Self::scan_entries(&mut bridge).map(|size| (bridge.into_inner(), size))
+            let mut source = EofReader {
+                inner: SyncIoBridge::new(header_reader),
+                reached_eof: false,
+            };
+            let result = Self::scan_entries(&mut source);
+            let reached_eof = source.reached_eof;
+            (
+                result.map(|size| (source.inner.into_inner(), size)),
+                reached_eof,
+            )
         });
         let mut buffer = [0; READ_CHUNK];
         let mut pending = 0..0;
-        let (header_reader, size) = loop {
+        let mut source_error = None;
+        let parsed = loop {
             let mut pipe_closed = false;
             let feed = async {
                 if pending.is_empty() {
-                    let count = reader.read(&mut buffer).await?;
+                    let count = match reader.read(&mut buffer).await {
+                        Ok(count) => count,
+                        Err(error) => {
+                            source_error = Some(error);
+                            header_writer.shutdown().await?;
+                            return Ok::<_, io::Error>(false);
+                        }
+                    };
                     pending = 0..count;
                     if count == 0 {
                         header_writer.shutdown().await?;
@@ -517,7 +533,7 @@ impl Client {
             tokio::select! {
                 biased;
                 result = &mut parser => {
-                    break result.map_err(|error| CopyFromContainerError::Io(io::Error::other(error)))??;
+                    break result.map_err(|error| CopyFromContainerError::Io(io::Error::other(error)))?;
                 }
                 result = feed => {
                     if pipe_closed {
@@ -525,23 +541,44 @@ impl Client {
                         // Preserve that error rather than replacing it with BrokenPipe.
                         drop(header_writer);
                         return match parser.await {
-                            Ok(Err(error)) => Err(error),
-                            Ok(Ok(_)) => Err(CopyFromContainerError::Io(io::Error::other("tar parser closed its input unexpectedly"))),
+                            Ok((Err(error), _)) => Err(error),
+                            Ok((Ok(_), _)) => Err(CopyFromContainerError::Io(io::Error::other("tar parser closed its input unexpectedly"))),
                             Err(error) => Err(CopyFromContainerError::Io(io::Error::other(error))),
                         };
                     }
                     if !result.map_err(CopyFromContainerError::Io)? {
-                        break parser.await.map_err(|error| CopyFromContainerError::Io(io::Error::other(error)))??;
+                        break parser.await.map_err(|error| CopyFromContainerError::Io(io::Error::other(error)))?;
                     }
                 }
             }
         };
         drop(header_writer);
+        let (parsed, reached_eof) = parsed;
+        let (header_reader, size) = match parsed {
+            Ok(located) => located,
+            Err(error) => {
+                if reached_eof {
+                    if let Some(error) = source_error {
+                        return Err(CopyFromContainerError::Io(error));
+                    }
+                }
+                return Err(error);
+            }
+        };
 
         // The pipe may contain read-ahead bytes, followed by an unsent part of the last
         // chunk. Preserve both before continuing directly from the original reader.
         let buffered = io::Cursor::new(buffer[pending].to_vec());
-        let payload = header_reader.chain(buffered).chain(reader);
+        // Deliver an observed failure only if the selected payload reaches beyond the
+        // buffered bytes. Never poll the failed source again, even if a target retries.
+        let remaining_limit = if source_error.is_some() { 0 } else { u64::MAX };
+        let deferred_error = StreamReader::new(futures::stream::iter(
+            source_error.map(Err::<bytes::Bytes, _>),
+        ));
+        let payload = header_reader
+            .chain(buffered)
+            .chain(deferred_error)
+            .chain(reader.take(remaining_limit));
         target
             .copy_from_reader(ExactSizeReader::new(payload, size))
             .await
@@ -953,6 +990,22 @@ where
 /// an image descriptor has no explicit registry prefix (e.g. `postgres:16`).
 const DOCKER_HUB_REGISTRY: &str = "index.docker.io";
 
+/// Records whether the parser actually needed bytes beyond the closed header pipe.
+struct EofReader<R> {
+    inner: R,
+    reached_eof: bool,
+}
+
+impl<R: Read> Read for EofReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        if count == 0 && !buffer.is_empty() {
+            self.reached_eof = true;
+        }
+        Ok(count)
+    }
+}
+
 /// Yields exactly `size` bytes of `inner`, failing with `UnexpectedEof` if it ends sooner.
 struct ExactSizeReader<R> {
     inner: Take<R>,
@@ -1194,6 +1247,75 @@ mod tests {
             DOCKER_HUB_REGISTRY
         );
         assert_eq!(resolve_registry("ghcr.io/org/img@sha256:abcdef"), "ghcr.io");
+    }
+
+    #[test]
+    fn extract_file_entry_defers_errors_after_buffered_bytes() {
+        struct FailingReader {
+            prefix: io::Cursor<Vec<u8>>,
+            release_parser: Option<std::sync::mpsc::Sender<()>>,
+            failed: bool,
+        }
+        impl AsyncRead for FailingReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let start = self.prefix.position() as usize;
+                let count = (self.prefix.get_ref().len() - start).min(buf.remaining());
+                if count != 0 {
+                    buf.put_slice(&self.prefix.get_ref()[start..start + count]);
+                    self.prefix.set_position((start + count) as u64);
+                    return Poll::Ready(Ok(()));
+                }
+                assert!(!self.failed, "failed source must not be polled again");
+                self.failed = true;
+                self.release_parser.take().unwrap().send(()).unwrap();
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "source reset",
+                )))
+            }
+        }
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_data(
+                &mut ustar_header(EntryType::Regular, 7),
+                "file.txt",
+                &b"payload"[..],
+            )
+            .unwrap();
+        let archive = builder.into_inner().unwrap();
+        for prefix_len in [519, 515, 100] {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            // Delay the parser until the source has returned its error, making the race deterministic.
+            let blocker = runtime.spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            started_rx.recv().unwrap();
+            let reader = FailingReader {
+                prefix: io::Cursor::new(archive[..prefix_len].to_vec()),
+                release_parser: Some(release_tx),
+                failed: false,
+            };
+            let result = runtime.block_on(Client::extract_file_entry(reader, Vec::new()));
+            runtime.block_on(blocker).unwrap();
+            if prefix_len == 519 {
+                assert_eq!(result.unwrap(), b"payload");
+            } else {
+                assert!(
+                    matches!(result, Err(CopyFromContainerError::Io(error)) if error.kind() == io::ErrorKind::ConnectionReset)
+                );
+            }
+        }
     }
 
     fn ustar_header(entry_type: EntryType, size: usize) -> tar::Header {
