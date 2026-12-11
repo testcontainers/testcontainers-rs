@@ -1,5 +1,5 @@
 use crate::{
-    core::{ports::ContainerPort, ImageSelection, WaitFor},
+    core::{ports::ContainerPort, ImageReference, ImageSelection, WaitFor},
     Image,
 };
 
@@ -97,6 +97,22 @@ impl GenericImage {
     pub fn with_exposed_port(mut self, port: ContainerPort) -> Self {
         self.exposed_ports.push(port);
         self
+    }
+}
+
+/// Creates a configurable image from a complete image reference.
+///
+/// ```
+/// use testcontainers::{GenericImage, Image, core::ImageReference};
+/// let reference: ImageReference = "redis:7.4".parse()?;
+/// let image = GenericImage::from(reference);
+/// assert_eq!(image.name(), "redis");
+/// # Ok::<(), testcontainers::core::ParseImageReferenceError>(())
+/// ```
+impl From<ImageReference> for GenericImage {
+    fn from(reference: ImageReference) -> Self {
+        let (name, selection) = reference.into_parts();
+        Self::new_with_selection(name, selection)
     }
 }
 

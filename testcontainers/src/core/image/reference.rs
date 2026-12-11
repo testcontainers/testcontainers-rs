@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, str::FromStr};
 
 /// Selects image content by tag, digest, or a tag annotated with a digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +30,8 @@ impl ImageSelection {
 /// port, and namespace, but excludes tag and digest.
 ///
 /// This is a structural representation, not a validated reference. Construction
-/// and formatting do not contact a registry or validate Docker reference syntax.
+/// with `new` and formatting do not validate Docker reference syntax.
+/// Parsing with `str::parse` checks syntax without contacting a registry.
 /// Docker reports invalid references when the request is pulled or created.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageReference {
@@ -45,6 +46,10 @@ impl ImageReference {
             name: name.into(),
             selection,
         }
+    }
+
+    pub(crate) fn into_parts(self) -> (String, ImageSelection) {
+        (self.name, self.selection)
     }
 
     /// Image name, including any explicit registry, port, and namespace.
@@ -66,5 +71,64 @@ impl fmt::Display for ImageReference {
                 write!(f, "{}:{tag}@{digest}", self.name)
             }
         }
+    }
+}
+
+/// A failure to parse a complete Docker image reference.
+#[derive(Debug, thiserror::Error)]
+pub enum ParseImageReferenceError {
+    /// The reference does not follow Docker reference syntax.
+    #[error("invalid image reference at byte {position}: {detail}")]
+    Syntax { position: usize, detail: String },
+    /// The digest encoding or length does not match its algorithm.
+    #[error("invalid image digest: {detail}")]
+    Digest { detail: String },
+}
+
+impl FromStr for ImageReference {
+    type Err = ParseImageReferenceError;
+
+    /// Parses a complete reference, preserving its name without registry expansion.
+    /// A name without a tag or digest selects `latest`, following Docker's convention.
+    ///
+    /// ```
+    /// use testcontainers::core::{ImageReference, ImageSelection};
+    /// let reference: ImageReference = "localhost:5000/team/redis:7.4".parse()?;
+    /// assert_eq!(reference.name(), "localhost:5000/team/redis");
+    /// assert_eq!(reference.selection(), &ImageSelection::Tag("7.4".into()));
+    /// # Ok::<(), testcontainers::core::ParseImageReferenceError>(())
+    /// ```
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        use container_image_dist_ref::{
+            digest::{Compliance, Standard},
+            ImgRef,
+        };
+        let parsed = ImgRef::new(input).map_err(|error| ParseImageReferenceError::Syntax {
+            position: usize::from(error.index()),
+            detail: format!("{:?}", error.kind()),
+        })?;
+        if let Some(digest) = parsed.digest() {
+            if !digest.compliance().compliant_with(Standard::Distribution) {
+                return Err(ParseImageReferenceError::Digest {
+                    detail: "digest must follow Docker distribution syntax".into(),
+                });
+            }
+            digest
+                .encoded()
+                .validate_algorithm(&digest.algorithm(), Compliance::Distribution)
+                .map_err(|error| ParseImageReferenceError::Digest {
+                    detail: format!("{:?}", error.kind()),
+                })?;
+        }
+        let selection = match (parsed.tag(), parsed.digest()) {
+            (Some(tag), Some(digest)) => ImageSelection::TagAndDigest {
+                tag: tag.into(),
+                digest: digest.to_str().into(),
+            },
+            (None, Some(digest)) => ImageSelection::Digest(digest.to_str().into()),
+            (Some(tag), None) => ImageSelection::Tag(tag.into()),
+            (None, None) => ImageSelection::Tag("latest".into()),
+        };
+        Ok(Self::new(parsed.name().to_str(), selection))
     }
 }

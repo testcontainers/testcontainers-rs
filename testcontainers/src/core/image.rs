@@ -18,7 +18,7 @@ use crate::{
 };
 
 mod reference;
-pub use reference::{ImageReference, ImageSelection};
+pub use reference::{ImageReference, ImageSelection, ParseImageReferenceError};
 
 mod exec;
 mod image_ext;

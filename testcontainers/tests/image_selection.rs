@@ -129,3 +129,57 @@ fn module_selection_preserves_composite_tag_input() {
         "mirror:5000/example:1@sha256:abc"
     );
 }
+
+#[test]
+fn parse_complete_references_without_expanding_names() {
+    use testcontainers::core::ImageReference;
+    let digest = format!("sha256:{}", "a".repeat(64));
+    for name in [
+        "redis",
+        "team/redis",
+        "localhost:5000/team/redis",
+        "registry.example:5000/team/redis",
+        "[2001:db8::1]:5000/team/redis",
+    ] {
+        for selection in [
+            ImageSelection::Tag("7.4".into()),
+            ImageSelection::Digest(digest.clone()),
+            ImageSelection::TagAndDigest {
+                tag: "7.4".into(),
+                digest: digest.clone(),
+            },
+        ] {
+            let expected = ImageReference::new(name, selection);
+            let parsed: ImageReference = expected.to_string().parse().unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string(), expected.to_string());
+        }
+    }
+    let parsed: ImageReference = format!("redis@{digest}").parse().unwrap();
+    let image = GenericImage::from(parsed.clone());
+    assert_eq!(image.with_name("redis").image_reference(), parsed);
+    let bare: ImageReference = "redis".parse().unwrap();
+    assert_eq!(bare.name(), "redis");
+    assert_eq!(bare.selection(), &ImageSelection::Tag("latest".into()));
+}
+
+#[test]
+fn parse_rejects_malformed_references() {
+    use testcontainers::core::ImageReference;
+    for input in [
+        "",
+        "redis:",
+        "redis@",
+        "redis:@sha256:abc",
+        "redis@@sha256:abc",
+        "redis:7@sha256:abc",
+        "redis:has space",
+        "team/UPPER:tag",
+        "https://registry/repo:tag",
+        "redis:tag@sha256:",
+        "redis:tag@sha256:gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+        "[::1]:bad/repo:tag",
+    ] {
+        assert!(input.parse::<ImageReference>().is_err(), "accepted {input}");
+    }
+}

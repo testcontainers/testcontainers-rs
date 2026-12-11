@@ -11,7 +11,10 @@ pub use self::{
         CopyToContainerCollection, CopyToContainerError,
     },
     healthcheck::Healthcheck,
-    image::{ContainerState, ExecCommand, Image, ImageExt, ImageReference, ImageSelection},
+    image::{
+        ContainerState, ExecCommand, Image, ImageExt, ImageReference, ImageSelection,
+        ParseImageReferenceError,
+    },
     mounts::{AccessMode, Mount, MountTmpfsOptions, MountType},
     ports::{ContainerPort, IntoContainerPort},
     wait::{cmd_wait::CmdWaitFor, WaitFor},

@@ -126,6 +126,22 @@ Every module implements `Image::image_selection`; the former `Image::tag` method
 removed. Modules migrating composite tag defaults can use
 `ImageSelection::from_tag` in their selection implementation.
 
+Complete references can be parsed using `FromStr`, then converted into an image:
+
+```rust
+use testcontainers::{GenericImage, core::ImageReference};
+
+let reference: ImageReference = "localhost:5000/team/redis:7.4".parse()?;
+let image = GenericImage::from(reference);
+# Ok::<(), testcontainers::core::ParseImageReferenceError>(())
+```
+
+Parsing returns `ParseImageReferenceError` for malformed syntax or digest encoding.
+It preserves the image name without expanding Docker Hub defaults. A bare name
+such as `redis` selects `latest` when parsed. In contrast, `ImageReference::new`
+just combines already separated name and selection; Docker still validates that
+path when pulling or creating a container.
+
 ## Configuring a module after request options
 
 Common options return a `ContainerRequest<I>`. Use `configure_image` to change the
