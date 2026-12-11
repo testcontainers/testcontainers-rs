@@ -17,10 +17,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 async-trait = { version = "0.1" }
-bollard = { version = "0.21.0", features = ["buildkit_providerless", "time"] }
+bollard = { version = "0.22.0", features = ["buildkit_providerless", "time"] }
 http = "1.1"
 bytes = "1.6.0"
-conquer-once = { version = "0.4", optional = true }
 docker-compose-types = { version = "0.24", optional = true }
 docker_credential = "1.3.1"
 either = "1.12.0"
@@ -46,7 +45,7 @@ tokio = { version = "1", features = ["macros", "fs", "rt-multi-thread", "process
 tokio-stream = "0.1.15"
 astral-tokio-tar = "0.7.0"
 tokio-util = { version = "0.7.10", features = ["io"] }
-ferroid = { version = "2.0.0", features = ["std", "ulid", "base32"] }
+ferroid = { version = "3", features = ["ulid", "thread-rng", "base32"] }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1.8.0", features = ["v4"], optional = true }
 
@@ -59,7 +58,7 @@ ring = ["bollard/ssl"]
 aws-lc-rs = ["bollard/aws-lc-rs"]
 ssl = ["bollard/ssl_providerless"]
 blocking = []
-watchdog = ["signal-hook", "conquer-once", "tokio/signal"]
+watchdog = ["signal-hook", "tokio/signal"]
 http_wait = ["http_wait_plain", "reqwest/rustls"]
 http_wait_plain = ["reqwest"]
 properties-config = ["serde-java-properties"]

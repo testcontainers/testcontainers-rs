@@ -6,13 +6,12 @@
 use std::{
     collections::BTreeSet,
     future::{poll_fn, Future},
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc, Mutex, OnceLock},
     task::{Context, Poll},
     thread,
     time::Duration,
 };
 
-use conquer_once::OnceCell;
 use futures::future::join_all;
 use tokio::runtime::Runtime;
 
@@ -23,7 +22,7 @@ const STOP_TIMEOUT_SECS: i32 = 5;
 /// How long removal waits for the stop request, since Docker answers it only once a killed container has exited.
 const STOP_REQUEST_LIMIT: Duration = Duration::from_secs(7);
 
-static WATCHDOG: OnceCell<Mutex<Watchdog>> = OnceCell::uninit();
+static WATCHDOG: OnceLock<Mutex<Watchdog>> = OnceLock::new();
 
 /// Installs the signal handlers before returning, so a signal from then on reaches the background thread.
 fn start(docker: Arc<Client>) {
@@ -321,6 +320,18 @@ mod tests {
             head.push(byte[0]);
         }
         let head = String::from_utf8(head).expect("request head is UTF-8");
+        if head.starts_with("GET /version ") {
+            let body = r#"{"ApiVersion":"1.45"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("fake daemon reports its version");
+            return;
+        }
         if let Some(target) = head.strip_prefix("DELETE ") {
             let target = target.split(' ').next().expect("request target");
             removals
@@ -349,7 +360,9 @@ mod tests {
         let config = env::Config::load::<FakeDaemonEnv>()
             .await
             .expect("config loads");
-        let docker = Client::new_with_config(config).expect("client connects");
+        let docker = Client::new_with_config(config)
+            .await
+            .expect("client connects");
         tokio::spawn(async move {
             ContainerCleanup {
                 docker: &docker,
@@ -363,6 +376,6 @@ mod tests {
             .await
             .expect("removal is requested within nextest's grace period")
             .expect("fake daemon is running");
-        assert!(target.contains("/containers/stalled?"), "{target}");
+        assert!(target.starts_with("/v1.45/containers/stalled?"), "{target}");
     }
 }

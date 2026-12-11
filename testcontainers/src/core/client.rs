@@ -13,14 +13,14 @@ use bollard::{
     query_parameters::{
         BuildImageOptionsBuilder, BuilderVersion, CreateContainerOptions,
         CreateImageOptionsBuilder, DownloadFromContainerOptionsBuilder, InspectContainerOptions,
-        InspectContainerOptionsBuilder, InspectNetworkOptions, InspectNetworkOptionsBuilder,
-        ListContainersOptionsBuilder, ListNetworksOptions, LogsOptionsBuilder,
-        RemoveContainerOptionsBuilder, StartContainerOptions, StopContainerOptionsBuilder,
-        UploadToContainerOptionsBuilder,
+        InspectContainerOptionsBuilder, InspectImageOptions, InspectNetworkOptions,
+        InspectNetworkOptionsBuilder, ListContainersOptionsBuilder, ListNetworksOptions,
+        LogsOptionsBuilder, RemoveContainerOptionsBuilder, StartContainerOptions,
+        StopContainerOptionsBuilder, UploadToContainerOptionsBuilder,
     },
     Docker,
 };
-use ferroid::{base32::Base32UlidExt, id::ULID};
+use ferroid::{base32::Base32Ext, id::ULID};
 use futures::{pin_mut, StreamExt, TryStreamExt};
 use tokio::{
     io::AsyncRead,
@@ -152,11 +152,15 @@ pub(crate) struct Client {
 impl Client {
     async fn new() -> Result<Client, ClientError> {
         let config = env::Config::load::<env::Os>().await?;
-        Self::new_with_config(config)
+        Self::new_with_config(config).await
     }
 
-    pub(crate) fn new_with_config(config: env::Config) -> Result<Client, ClientError> {
+    pub(crate) async fn new_with_config(config: env::Config) -> Result<Client, ClientError> {
         let bollard = bollard_client::init(&config).map_err(ClientError::Init)?;
+        let bollard = bollard
+            .negotiate_version()
+            .await
+            .map_err(ClientError::Init)?;
         Ok(Client { config, bollard })
     }
 
@@ -249,6 +253,7 @@ impl Client {
                 timeout_seconds.map(|t| StopContainerOptionsBuilder::new().t(t).build()),
             )
             .await
+            .map(|_| ())
             .map_err(ClientError::StopContainer)
     }
 
@@ -256,6 +261,7 @@ impl Client {
         self.bollard
             .start_container(id, None::<StartContainerOptions>)
             .await
+            .map(|_| ())
             .map_err(ClientError::Init)
     }
 
@@ -405,6 +411,7 @@ impl Client {
         self.bollard
             .start_container(container_id, None::<StartContainerOptions>)
             .await
+            .map(|_| ())
             .map_err(ClientError::StartContainer)
     }
 
@@ -538,7 +545,11 @@ impl Client {
             let lock = get_build_lock(descriptor).await;
             let _guard = lock.lock().await;
 
-            match self.bollard.inspect_image(descriptor).await {
+            match self
+                .bollard
+                .inspect_image(descriptor, None::<InspectImageOptions>)
+                .await
+            {
                 Ok(_) => {
                     log::info!("Image '{}' already exists, skipping build", descriptor);
                     return Ok(());
@@ -701,6 +712,10 @@ impl Client {
     }
 
     pub(crate) async fn docker_hostname(&self) -> Result<url::Host, ClientError> {
+        if let Some(host) = self.config.host_override() {
+            return Ok(host.clone());
+        }
+
         let docker_host = &self.config.docker_host();
         let docker_host_url = Url::from_str(docker_host)
             .map_err(|e| ConfigurationError::InvalidDockerHost(e.to_string()))?;
@@ -992,7 +1007,7 @@ mod tests {
 
         let config = env::Config::load::<OsEnvWithPlatformLinuxAmd64>().await?;
         println!("Config platform: {:?}", config.platform());
-        let client = Client::new_with_config(config)?;
+        let client = Client::new_with_config(config).await?;
 
         // remove image if exists (it may already have another platform variant)
         let credentials = client.credentials_for_image(IMAGE).await;
@@ -1007,13 +1022,16 @@ mod tests {
 
         client.pull_image(IMAGE, None).await?;
 
-        let image = client.bollard.inspect_image(IMAGE).await?;
+        let image = client
+            .bollard
+            .inspect_image(IMAGE, None::<InspectImageOptions>)
+            .await?;
 
         assert_eq!(Some("linux".to_string()), image.os);
         assert_eq!(Some("amd64".to_string()), image.architecture);
 
         let config = env::Config::load::<OsEnvWithPlatformLinux386>().await?;
-        let client = Client::new_with_config(config)?;
+        let client = Client::new_with_config(config).await?;
 
         client
             .bollard
@@ -1022,7 +1040,10 @@ mod tests {
 
         client.pull_image(IMAGE, None).await?;
 
-        let image = client.bollard.inspect_image(IMAGE).await?;
+        let image = client
+            .bollard
+            .inspect_image(IMAGE, None::<InspectImageOptions>)
+            .await?;
 
         assert_eq!(Some("linux".to_string()), image.os);
         assert_eq!(Some("386".to_string()), image.architecture);
