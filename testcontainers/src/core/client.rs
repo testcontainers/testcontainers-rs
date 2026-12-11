@@ -20,14 +20,14 @@ use bollard::{
     query_parameters::{
         BuildImageOptionsBuilder, BuilderVersion, CreateContainerOptions,
         CreateImageOptionsBuilder, DownloadFromContainerOptionsBuilder, InspectContainerOptions,
-        InspectContainerOptionsBuilder, InspectNetworkOptions, InspectNetworkOptionsBuilder,
-        ListContainersOptionsBuilder, ListNetworksOptions, LogsOptionsBuilder,
-        RemoveContainerOptionsBuilder, StartContainerOptions, StopContainerOptionsBuilder,
-        UploadToContainerOptionsBuilder,
+        InspectContainerOptionsBuilder, InspectImageOptions, InspectNetworkOptions,
+        InspectNetworkOptionsBuilder, ListContainersOptionsBuilder, ListNetworksOptions,
+        LogsOptionsBuilder, RemoveContainerOptionsBuilder, StartContainerOptions,
+        StopContainerOptionsBuilder, UploadToContainerOptionsBuilder,
     },
     Docker,
 };
-use ferroid::{base32::Base32UlidExt, id::ULID};
+use ferroid::{base32::Base32Ext, id::ULID};
 use futures::{StreamExt, TryStreamExt};
 use tar::{Archive as TarArchive, EntryType};
 use tokio::{
@@ -159,11 +159,15 @@ pub(crate) struct Client {
 impl Client {
     async fn new() -> Result<Client, ClientError> {
         let config = env::Config::load::<env::Os>().await?;
-        Self::new_with_config(config)
+        Self::new_with_config(config).await
     }
 
-    pub(crate) fn new_with_config(config: env::Config) -> Result<Client, ClientError> {
+    pub(crate) async fn new_with_config(config: env::Config) -> Result<Client, ClientError> {
         let bollard = bollard_client::init(&config).map_err(ClientError::Init)?;
+        let bollard = bollard
+            .negotiate_version()
+            .await
+            .map_err(ClientError::Init)?;
         Ok(Client { config, bollard })
     }
 
@@ -256,6 +260,7 @@ impl Client {
                 timeout_seconds.map(|t| StopContainerOptionsBuilder::new().t(t).build()),
             )
             .await
+            .map(|_| ())
             .map_err(ClientError::StopContainer)
     }
 
@@ -263,6 +268,7 @@ impl Client {
         self.bollard
             .start_container(id, None::<StartContainerOptions>)
             .await
+            .map(|_| ())
             .map_err(ClientError::Init)
     }
 
@@ -412,6 +418,7 @@ impl Client {
         self.bollard
             .start_container(container_id, None::<StartContainerOptions>)
             .await
+            .map(|_| ())
             .map_err(ClientError::StartContainer)
     }
 
@@ -609,7 +616,11 @@ impl Client {
             let lock = get_build_lock(descriptor).await;
             let _guard = lock.lock().await;
 
-            match self.bollard.inspect_image(descriptor).await {
+            match self
+                .bollard
+                .inspect_image(descriptor, None::<InspectImageOptions>)
+                .await
+            {
                 Ok(_) => {
                     log::info!("Image '{}' already exists, skipping build", descriptor);
                     return Ok(());
@@ -772,6 +783,10 @@ impl Client {
     }
 
     pub(crate) async fn docker_hostname(&self) -> Result<url::Host, ClientError> {
+        if let Some(host) = self.config.host_override() {
+            return Ok(host.clone());
+        }
+
         let docker_host = &self.config.docker_host();
         let docker_host_url = Url::from_str(docker_host)
             .map_err(|e| ConfigurationError::InvalidDockerHost(e.to_string()))?;
@@ -851,7 +866,6 @@ impl Client {
         network: Option<&str>,
         labels: &HashMap<String, String>,
     ) -> Result<Option<ContainerInfo>, ClientError> {
-        use bollard::models::ContainerSummaryStateEnum;
         let filters = [
             name.map(|value| ("name".to_string(), vec![value.to_string()])),
             network.map(|value| ("network".to_string(), vec![value.to_string()])),
@@ -887,18 +901,20 @@ impl Client {
             );
         }
 
-        Ok(containers
+        let Some(id) = containers
             .into_iter()
             // Use `max_by_key()` instead of `next()` to ensure we're
             // returning the id of most recently created container.
             .max_by_key(|container| container.created.unwrap_or(i64::MIN))
-            .and_then(|container| {
-                container.id.map(|id| {
-                    let is_running =
-                        matches!(container.state, Some(ContainerSummaryStateEnum::RUNNING));
-                    ContainerInfo { id, is_running }
-                })
-            }))
+            .and_then(|container| container.id)
+        else {
+            return Ok(None);
+        };
+
+        // Docker's list snapshot can still say "running" after stop has completed.
+        // Inspect the selected container so reuse does not skip its restart.
+        let is_running = self.container_is_running(&id).await?;
+        Ok(Some(ContainerInfo { id, is_running }))
     }
 }
 
@@ -991,6 +1007,78 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "reusable-containers")]
+    #[tokio::test]
+    async fn test_get_container_inspects_current_state() -> anyhow::Result<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        // Docker's container list can lag behind inspect after a state change.
+        for (listed_state, running) in [("running", false), ("exited", true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let server = tokio::spawn(async move {
+                let responses = [
+                    (
+                        "/containers/json",
+                        format!(r#"[{{"Id":"reusable","State":"{listed_state}"}}]"#),
+                    ),
+                    (
+                        "/containers/reusable/json",
+                        format!(r#"{{"State":{{"Running":{running}}}}}"#),
+                    ),
+                ];
+                for (path, body) in responses {
+                    let (stream, _) = listener.accept().await?;
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await?;
+                    let target = line.split_whitespace().nth(1).expect("request target");
+                    assert!(target
+                        .split('?')
+                        .next()
+                        .expect("request path")
+                        .ends_with(path));
+                    loop {
+                        line.clear();
+                        anyhow::ensure!(
+                            stream.read_line(&mut line).await? != 0,
+                            "request headers are incomplete"
+                        );
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.get_mut().write_all(response.as_bytes()).await?;
+                }
+                anyhow::Ok(())
+            });
+            let client = Client {
+                config: env::Config::default(),
+                bollard: Docker::connect_with_http(
+                    &format!("http://{address}"),
+                    5,
+                    bollard::API_DEFAULT_VERSION,
+                )?,
+            };
+
+            let container = client
+                .get_container(Some("reusable"), None, &HashMap::new())
+                .await?
+                .expect("container is found");
+            assert_eq!(container.id, "reusable");
+            assert_eq!(container.is_running, running);
+            tokio::time::timeout(std::time::Duration::from_secs(5), server).await???;
+        }
+        Ok(())
+    }
+
     #[derive(Debug)]
     struct OsEnvWithPlatformLinuxAmd64;
 
@@ -1023,7 +1111,7 @@ mod tests {
 
         let config = env::Config::load::<OsEnvWithPlatformLinuxAmd64>().await?;
         println!("Config platform: {:?}", config.platform());
-        let client = Client::new_with_config(config)?;
+        let client = Client::new_with_config(config).await?;
 
         // remove image if exists (it may already have another platform variant)
         let credentials = client.credentials_for_image(IMAGE).await;
@@ -1038,13 +1126,16 @@ mod tests {
 
         client.pull_image(IMAGE, None).await?;
 
-        let image = client.bollard.inspect_image(IMAGE).await?;
+        let image = client
+            .bollard
+            .inspect_image(IMAGE, None::<InspectImageOptions>)
+            .await?;
 
         assert_eq!(Some("linux".to_string()), image.os);
         assert_eq!(Some("amd64".to_string()), image.architecture);
 
         let config = env::Config::load::<OsEnvWithPlatformLinux386>().await?;
-        let client = Client::new_with_config(config)?;
+        let client = Client::new_with_config(config).await?;
 
         client
             .bollard
@@ -1053,7 +1144,10 @@ mod tests {
 
         client.pull_image(IMAGE, None).await?;
 
-        let image = client.bollard.inspect_image(IMAGE).await?;
+        let image = client
+            .bollard
+            .inspect_image(IMAGE, None::<InspectImageOptions>)
+            .await?;
 
         assert_eq!(Some("linux".to_string()), image.os);
         assert_eq!(Some("386".to_string()), image.architecture);

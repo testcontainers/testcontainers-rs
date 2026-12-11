@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bollard::{
@@ -12,8 +12,10 @@ use bollard::{
 use crate::core::containers::host::HostPortExposure;
 use crate::{
     core::{
+        async_drop,
         client::{Client, ClientError},
         copy::CopyToContainer,
+        env,
         error::{Result, WaitContainerError},
         mounts::{AccessMode, Mount, MountType},
         network::Network,
@@ -23,6 +25,62 @@ use crate::{
 };
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Removes a created container on drop, unless disarmed.
+///
+/// Covers the window between `create_container` and the start of the container, after
+/// which the [`ContainerAsync`]'s own `Drop` takes over. Without it, a failure or a
+/// startup timeout in that window would leave the container behind.
+struct CreatedContainerGuard {
+    id: String,
+    client: Arc<Client>,
+    armed: bool,
+}
+
+impl CreatedContainerGuard {
+    fn new(id: String, client: Arc<Client>) -> Self {
+        Self {
+            id,
+            client,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CreatedContainerGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+
+        let id = self.id.clone();
+        let client = self.client.clone();
+        let command = client.config.command();
+
+        async_drop::async_drop(async move {
+            log::trace!("Container {id} was not started, cleaning up");
+            match command {
+                env::Command::Remove => match client.rm(&id).await {
+                    // a container that is still there stays registered, so that the watchdog
+                    // can still remove it on a termination signal
+                    Ok(()) => {
+                        #[cfg(feature = "watchdog")]
+                        crate::watchdog::unregister(&id);
+                    }
+                    Err(e) => {
+                        log::error!("Failed to remove container that was not started: {e}");
+                    }
+                },
+                // a kept container was never registered with the watchdog
+                env::Command::Keep => {}
+            }
+        });
+    }
+}
 #[cfg(feature = "reusable-containers")]
 static TESTCONTAINERS_SESSION_ID: std::sync::LazyLock<ferroid::id::ULID> =
     std::sync::LazyLock::new(ferroid::id::ULID::now);
@@ -130,11 +188,22 @@ where
                     )));
                 }
 
+                // The `org.testcontainers` standard label identifies containers
+                // for ecosystem tooling, but reusable containers created before
+                // it was added don't carry it. Exclude it from the lookup filter
+                // so they stay findable; it is still stamped on created
+                // containers via `labels` below.
+                let lookup_labels: HashMap<String, String> = labels
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "org.testcontainers")
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+
                 if let Some(container_info) = client
                     .get_container(
                         container_req.container_name().as_deref(),
                         container_req.network().as_deref(),
-                        &labels,
+                        &lookup_labels,
                     )
                     .await?
                 {
@@ -361,6 +430,9 @@ where
             res => res,
         }?;
 
+        // removes the container again if starting it fails or times out
+        let mut guard = CreatedContainerGuard::new(container_id.clone(), client.clone());
+
         let copy_to_sources: Vec<&CopyToContainer> = container_req.copy_to_sources().collect();
 
         for copy_to_source in copy_to_sources {
@@ -380,6 +452,8 @@ where
 
         tokio::time::timeout(startup_timeout, async {
             client.start_container(&container_id).await?;
+            // from here on, the container's own `Drop` is responsible
+            guard.disarm();
 
             let container = ContainerAsync::new(
                 container_id,
@@ -528,6 +602,7 @@ mod tests {
             "testcontainers".to_string(),
         );
 
+        labels.insert("org.testcontainers".to_string(), "true".to_string());
         #[cfg(feature = "reusable-containers")]
         labels.extend([(
             "org.testcontainers.session-id".to_string(),
@@ -1059,6 +1134,125 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn async_start_should_remove_container_on_startup_timeout() -> anyhow::Result<()> {
+        let client = Client::lazy_client().await?;
+        // with `TESTCONTAINERS_COMMAND=keep`, the container is meant to stay
+        if client.config.command() != env::Command::Remove {
+            return Ok(());
+        }
+        let test_name = format!("startup-timeout-{}", std::process::id());
+
+        let result = GenericImage::new("testcontainers/helloworld", "1.3.0")
+            .with_label("test-name", &test_name)
+            // expires while the container is being started
+            .with_startup_timeout(Duration::from_millis(1))
+            .start()
+            .await;
+
+        // remove what was left behind first, so that a failing test does not leak it
+        let leftovers = client
+            .list_containers_by_label("test-name", &test_name)
+            .await?;
+        for container in &leftovers {
+            client
+                .rm(container.id.as_deref().unwrap_or_default())
+                .await?;
+        }
+
+        assert!(
+            matches!(
+                result,
+                Err(crate::TestcontainersError::WaitContainer(
+                    WaitContainerError::StartupTimeout
+                ))
+            ),
+            "start must time out"
+        );
+        assert!(
+            leftovers.is_empty(),
+            "containers left behind: {leftovers:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn async_start_should_remove_container_that_fails_to_start() -> anyhow::Result<()> {
+        let client = Client::lazy_client().await?;
+        // with `TESTCONTAINERS_COMMAND=keep`, the container is meant to stay
+        if client.config.command() != env::Command::Remove {
+            return Ok(());
+        }
+        let test_name = format!("failed-start-{}", std::process::id());
+
+        let result = GenericImage::new("testcontainers/helloworld", "1.3.0")
+            .with_entrypoint("/does-not-exist")
+            .with_label("test-name", &test_name)
+            .start()
+            .await;
+
+        // remove what was left behind first, so that a failing test does not leak it
+        let leftovers = client
+            .list_containers_by_label("test-name", &test_name)
+            .await?;
+        for container in &leftovers {
+            client
+                .rm(container.id.as_deref().unwrap_or_default())
+                .await?;
+        }
+
+        assert!(result.is_err(), "start must fail");
+        assert!(
+            leftovers.is_empty(),
+            "containers left behind: {leftovers:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn async_start_should_remove_container_on_startup_timeout_while_waiting_until_ready(
+    ) -> anyhow::Result<()> {
+        let client = Client::lazy_client().await?;
+        // with `TESTCONTAINERS_COMMAND=keep`, the container is meant to stay
+        if client.config.command() != env::Command::Remove {
+            return Ok(());
+        }
+        let test_name = format!("ready-timeout-{}", std::process::id());
+
+        let result = GenericImage::new("testcontainers/helloworld", "1.3.0")
+            // never becomes ready, so the timeout expires while the container is already started
+            .with_wait_for(WaitFor::message_on_stdout("this message is never printed"))
+            .with_label("test-name", &test_name)
+            .with_startup_timeout(Duration::from_secs(3))
+            .start()
+            .await;
+
+        // remove what was left behind first, so that a failing test does not leak it
+        let leftovers = client
+            .list_containers_by_label("test-name", &test_name)
+            .await?;
+        for container in &leftovers {
+            client
+                .rm(container.id.as_deref().unwrap_or_default())
+                .await?;
+        }
+
+        assert!(
+            matches!(
+                result,
+                Err(crate::TestcontainersError::WaitContainer(
+                    WaitContainerError::StartupTimeout
+                ))
+            ),
+            "start must time out"
+        );
+        assert!(
+            leftovers.is_empty(),
+            "containers left behind: {leftovers:?}"
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "reusable-containers")]
     #[tokio::test]
     async fn async_start_should_reuse_stopped_container() -> anyhow::Result<()> {
@@ -1095,6 +1289,49 @@ mod tests {
         assert_eq!(
             container_id_1, container_id_2,
             "Should reuse the same container ID"
+        );
+        assert!(
+            client.container_is_running(&container_id_2).await?,
+            "Container should be running after restart"
+        );
+        container2.rm().await.map_err(anyhow::Error::from)
+    }
+
+    #[cfg(feature = "reusable-containers")]
+    #[tokio::test]
+    async fn async_start_should_reuse_legacy_container_without_standard_label() -> anyhow::Result<()>
+    {
+        use crate::ReuseDirective;
+
+        let client = Client::lazy_client().await?;
+        let container_name = format!("test-reuse-legacy-{}", std::process::id());
+
+        // Simulate a reusable container created before `org.testcontainers=true`
+        // existed: overriding the label with an empty value drops it from the
+        // created container, like pre-upgrade versions did.
+        let container1 = GenericImage::new("testcontainers/helloworld", "1.3.0")
+            .with_container_name(&container_name)
+            .with_reuse(ReuseDirective::Always)
+            .with_label("org.testcontainers", "")
+            .start()
+            .await?;
+        let container_id_1 = container1.id().to_string();
+
+        container1.stop().await?;
+
+        // A current-version request (with the standard label) must still find
+        // and reuse the legacy container instead of failing with a 409 name
+        // conflict on create.
+        let container2 = GenericImage::new("testcontainers/helloworld", "1.3.0")
+            .with_container_name(&container_name)
+            .with_reuse(ReuseDirective::Always)
+            .start()
+            .await?;
+        let container_id_2 = container2.id().to_string();
+
+        assert_eq!(
+            container_id_1, container_id_2,
+            "Should reuse the legacy container ID"
         );
         assert!(
             client.container_is_running(&container_id_2).await?,
