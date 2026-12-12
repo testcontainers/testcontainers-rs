@@ -315,7 +315,7 @@ pub trait ImageExt<I: Image> {
     /// Injects device requests into the container request.
     ///
     /// This allows, for instance, exposing the underlying host's GPU:
-    /// https://docs.docker.com/compose/how-tos/gpu-support/#example-of-a-compose-file-for-running-a-service-with-access-to-1-gpu-device
+    /// <https://docs.docker.com/compose/how-tos/gpu-support/#example-of-a-compose-file-for-running-a-service-with-access-to-1-gpu-device>
     ///
     /// This brings in 2 requirements:
     ///

@@ -232,7 +232,7 @@ impl RawContainer {
 
     /// Returns stdout as a vector of bytes available at the moment of call (from container startup to present).
     ///
-    /// If you want to read stdout in asynchronous manner, use [`ContainerAsync::stdout`] instead.
+    /// If you want to read stdout in asynchronous manner, use [`Self::stdout`] instead.
     pub async fn stdout_to_vec(&self) -> Result<Vec<u8>> {
         let mut stdout = Vec::new();
         self.stdout(false).read_to_end(&mut stdout).await?;
@@ -241,7 +241,7 @@ impl RawContainer {
 
     /// Returns stderr as a vector of bytes available at the moment of call (from container startup to present).
     ///
-    /// If you want to read stderr in asynchronous manner, use [`ContainerAsync::stderr`] instead.
+    /// If you want to read stderr in asynchronous manner, use [`Self::stderr`] instead.
     pub async fn stderr_to_vec(&self) -> Result<Vec<u8>> {
         let mut stderr = Vec::new();
         self.stderr(false).read_to_end(&mut stderr).await?;

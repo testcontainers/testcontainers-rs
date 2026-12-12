@@ -106,6 +106,20 @@ jobs:
           cargo test --test async_runner -- --exact \
             bollard_can_run_hello_world_with_multi_thread
 
+  docs:
+    name: Documentation (docs.rs)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@nightly
+      - name: Build documentation with docs.rs configuration
+        env:
+          RUSTDOCFLAGS: --cfg docsrs -D warnings
+        run: cargo doc --lib --no-deps --all-features
+
   fmt:
     name: Rustfmt check
     runs-on: ubuntu-latest
