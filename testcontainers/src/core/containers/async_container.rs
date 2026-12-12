@@ -130,7 +130,7 @@ where
     pub async fn start(&self) -> Result<()> {
         self.raw.start().await?;
         let state = ContainerState::from_container(self).await?;
-        for cmd in self.image.exec_after_start(state)? {
+        for cmd in self.image().exec_after_start_async(state).await? {
             self.raw.exec(cmd).await?;
         }
         Ok(())

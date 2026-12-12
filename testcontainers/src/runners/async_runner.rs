@@ -473,7 +473,7 @@ where
             .await?;
 
             let state = ContainerState::from_container(&container).await?;
-            for cmd in container.image().exec_after_start(state)? {
+            for cmd in container.image().exec_after_start_async(state).await? {
                 container.exec(cmd).await?;
             }
 

@@ -152,10 +152,11 @@ exact address match, then a wildcard binding, then the first binding of the same
 family. Hostnames are resolved again on each call; keep the returned endpoint
 when multiple clients need to share one address.
 
-Startup hooks can use `ContainerState::endpoint(port)` synchronously. Host
-addresses are resolved when the snapshot is created, and DNS failures are only
-reported if the hook requests an endpoint. `ContainerState::host()` still returns
-the original hostname.
+Images that need an advertised address can override `Image::exec_after_start_async`
+and await `ContainerState::endpoint(port)`. The new hook delegates to the existing
+synchronous `exec_after_start` by default; existing image implementations need no
+changes. DNS resolution runs only when an endpoint is requested.
+`ContainerState::host()` still returns the original hostname.
 
 If you must pin a specific host port, switch to
 `with_mapped_port(host_port, container_port)` instead of `with_exposed_port`.

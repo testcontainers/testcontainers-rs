@@ -26,7 +26,7 @@ async fn ipv4_only_publication_produces_a_connectable_endpoint() -> anyhow::Resu
     assert_eq!(endpoint.port(), node.get_host_port_ipv4(8080).await?);
     assert!(node.get_host_port_ipv6(8080).await.is_err());
     let state = ContainerState::from_container(&node).await?;
-    assert_eq!(state.endpoint(8080)?, endpoint);
+    assert_eq!(state.endpoint(8080).await?, endpoint);
     assert_eq!(state.ports().bindings(8080).len(), 1);
 
     let mut stream = tokio::net::TcpStream::connect(endpoint).await?;

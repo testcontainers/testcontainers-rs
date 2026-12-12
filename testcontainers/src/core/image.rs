@@ -1,9 +1,4 @@
-use std::{
-    borrow::Cow,
-    fmt::Debug,
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-};
+use std::{borrow::Cow, fmt::Debug, future::Future, net::SocketAddr};
 
 pub use exec::ExecCommand;
 pub use image_ext::ImageExt;
@@ -14,7 +9,6 @@ use url::Host;
 use crate::{
     core::{
         copy::CopyToContainer,
-        endpoint::resolve_host,
         error::Result,
         mounts::Mount,
         ports::{ContainerPort, Ports},
@@ -117,6 +111,19 @@ where
         Ok(Default::default())
     }
 
+    /// Asynchronous variant of [`Self::exec_after_start`].
+    ///
+    /// The runner calls this hook after startup. By default it delegates to the
+    /// synchronous hook, so existing implementations keep their behavior. Override
+    /// this variant when preparing commands requires asynchronous work, such as
+    /// resolving [`ContainerState::endpoint`]. Override only one of the two hooks.
+    fn exec_after_start_async(
+        &self,
+        cs: ContainerState,
+    ) -> impl Future<Output = Result<Vec<ExecCommand>>> + Send {
+        std::future::ready(self.exec_after_start(cs))
+    }
+
     /// Returns commands that will be executed after the container has started, but before the
     /// [Image::ready_conditions] are awaited for.
     ///
@@ -133,7 +140,6 @@ pub struct ContainerState {
     id: String,
     host: Host,
     ports: Ports,
-    resolved_host: std::result::Result<Vec<IpAddr>, Arc<std::io::Error>>,
 }
 
 impl ContainerState {
@@ -141,16 +147,10 @@ impl ContainerState {
     where
         I: Image,
     {
-        let host = container.get_host().await?;
-        let ports = container.ports().await?;
-        // Hooks are synchronous, so resolve here and defer resolution errors until
-        // a hook requests an endpoint. Existing hooks can still use the hostname.
-        let resolved_host = resolve_host(&host).await.map_err(Arc::new);
         Ok(Self {
             id: container.id().into(),
-            host,
-            ports,
-            resolved_host,
+            host: container.get_host().await?,
+            ports: container.ports().await?,
         })
     }
 
@@ -165,26 +165,16 @@ impl ContainerState {
 
     /// Returns a concrete IP address and mapped port for the test process.
     ///
-    /// Prefers IPv4 when an IPv4 address and binding exist, otherwise uses IPv6.
-    /// Uses addresses resolved when this snapshot was created, without probing
-    /// connectivity. Useful for configuring advertised addresses before readiness.
-    pub fn endpoint(
+    /// Resolves this snapshot's hostname on demand. Prefers IPv4 when an IPv4
+    /// address and binding exist, otherwise uses IPv6. Does not probe connectivity.
+    /// Can be used from [`Image::exec_after_start_async`] to configure advertised addresses.
+    pub async fn endpoint(
         &self,
         internal_port: impl Into<ContainerPort>,
     ) -> std::result::Result<SocketAddr, EndpointError> {
-        let port = internal_port.into();
-        if self.ports.bindings(port).is_empty() {
-            return Err(EndpointError::PortNotPublished { port });
-        }
-        let addresses =
-            self.resolved_host
-                .as_ref()
-                .map_err(|source| EndpointError::ResolveHost {
-                    host: self.host.clone(),
-                    source: Arc::clone(source),
-                })?;
         self.ports
-            .endpoint_for_addresses(&self.host, port, addresses)
+            .endpoint_for(&self.host, internal_port.into())
+            .await
     }
 
     /// Returns the host port for the given internal container's port (`IPv4`).
@@ -209,5 +199,48 @@ impl ContainerState {
                 id: self.id.clone(),
                 port: internal_port,
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct LegacyHook {
+        invoked: AtomicBool,
+    }
+
+    impl Image for LegacyHook {
+        fn name(&self) -> &str {
+            "legacy-hook"
+        }
+
+        fn image_selection(&self) -> ImageSelection {
+            ImageSelection::from_tag("test")
+        }
+
+        fn ready_conditions(&self) -> Vec<WaitFor> {
+            Vec::new()
+        }
+
+        fn exec_after_start(&self, _state: ContainerState) -> Result<Vec<ExecCommand>> {
+            self.invoked.store(true, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn async_hook_delegates_to_existing_sync_implementation() {
+        let image = LegacyHook::default();
+        let state = ContainerState {
+            id: "test".into(),
+            host: Host::Domain("unresolvable.invalid".into()),
+            ports: Ports::default(),
+        };
+        image.exec_after_start_async(state).await.unwrap();
+        assert!(image.invoked.load(Ordering::SeqCst));
     }
 }

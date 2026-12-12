@@ -1,7 +1,6 @@
 use std::{
     io,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
 };
 
 use url::Host;
@@ -26,7 +25,7 @@ pub enum EndpointError {
     ResolveHost {
         host: Host,
         #[source]
-        source: Arc<io::Error>,
+        source: io::Error,
     },
     /// No resolved host address has a published port of the same family.
     #[error("host '{host}' has no address matching the published bindings for {port}")]
@@ -58,7 +57,7 @@ impl Ports {
             .await
             .map_err(|source| EndpointError::ResolveHost {
                 host: host.clone(),
-                source: Arc::new(source),
+                source,
             })?;
         self.endpoint_for_addresses(host, port, &addresses)
     }
@@ -75,25 +74,28 @@ impl Ports {
         }
         // Prefer IPv4 for compatibility with runtimes that only forward IPv4 ports.
         // A literal IPv6 host only produces IPv6 candidates, so it is never rewritten.
-        for address in addresses
-            .iter()
-            .filter(|address| address.is_ipv4())
-            .chain(addresses.iter().filter(|address| address.is_ipv6()))
-        {
-            let same_family = |binding: &&SocketAddr| binding.is_ipv4() == address.is_ipv4();
-            let binding = bindings
+        for ipv4 in [true, false] {
+            let mut candidates = addresses
                 .iter()
-                .find(|binding| binding.ip() == *address)
-                .or_else(|| {
-                    bindings
-                        .iter()
-                        .filter(same_family)
-                        .find(|binding| binding.ip().is_unspecified())
-                })
-                // The reachable host may differ from the Docker interface due to NAT.
-                .or_else(|| bindings.iter().find(same_family));
-            if let Some(binding) = binding {
-                return Ok(SocketAddr::new(*address, binding.port()));
+                .copied()
+                .filter(|address| address.is_ipv4() == ipv4);
+            // Consider every exact candidate before falling back to another interface.
+            for address in candidates.clone() {
+                if let Some(binding) = bindings.iter().find(|binding| binding.ip() == address) {
+                    return Ok(SocketAddr::new(address, binding.port()));
+                }
+            }
+            if let Some(address) = candidates.next() {
+                let same_family = |binding: &&SocketAddr| binding.is_ipv4() == ipv4;
+                let binding = bindings
+                    .iter()
+                    .filter(same_family)
+                    .find(|binding| binding.ip().is_unspecified())
+                    // The reachable host may differ from the Docker interface due to NAT.
+                    .or_else(|| bindings.iter().find(same_family));
+                if let Some(binding) = binding {
+                    return Ok(SocketAddr::new(address, binding.port()));
+                }
             }
         }
         Err(EndpointError::NoMatchingBinding {
@@ -175,6 +177,22 @@ mod tests {
         assert_eq!(
             select(&["0.0.0.0:32000", "192.0.2.10:32001"], &["192.0.2.10"]).unwrap(),
             "192.0.2.10:32001".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn later_exact_dns_candidate_wins_over_an_unrelated_binding() {
+        assert_eq!(
+            select(&["192.0.2.11:32001"], &["192.0.2.10", "192.0.2.11"]).unwrap(),
+            "192.0.2.11:32001".parse().unwrap()
+        );
+        assert_eq!(
+            select(
+                &["0.0.0.0:32000", "192.0.2.11:32001"],
+                &["192.0.2.10", "192.0.2.11"]
+            )
+            .unwrap(),
+            "192.0.2.11:32001".parse().unwrap()
         );
     }
 
