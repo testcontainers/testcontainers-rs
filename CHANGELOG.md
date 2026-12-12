@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.29.1] - 2026-12-12
+### Details
+#### Bug Fixes
+- Repair docs.rs build and add a CI check ([#1030](https://github.com/testcontainers/testcontainers-rs/pull/1030))
+
 ## [0.29.0] - 2026-12-12
 ### Details
 #### Bug Fixes
