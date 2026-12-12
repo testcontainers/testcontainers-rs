@@ -2,6 +2,42 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.29.0] - 2026-12-12
+### Details
+#### Bug Fixes
+- [❗] Make the blocking container's pause and unpause synchronous ([#990](https://github.com/testcontainers/testcontainers-rs/pull/990))
+- Bound watchdog cleanup and force removal on a second signal ([#986](https://github.com/testcontainers/testcontainers-rs/pull/986))
+- Pin Docker test runner and update russh ([#1022](https://github.com/testcontainers/testcontainers-rs/pull/1022))
+- Docker host resolution missing default rootless Docker path ([#1001](https://github.com/testcontainers/testcontainers-rs/pull/1001))
+- Inspect reusable containers before deciding to restart ([#1023](https://github.com/testcontainers/testcontainers-rs/pull/1023))
+- Initialise the watchdog with std OnceLock, so concurrent first registrations cannot panic ([#1005](https://github.com/testcontainers/testcontainers-rs/pull/1005))
+- Build the watchdog feature on Windows ([#981](https://github.com/testcontainers/testcontainers-rs/pull/981))
+- Remove the container if starting it fails or times out ([#998](https://github.com/testcontainers/testcontainers-rs/pull/998))
+- [❗] Replace unmaintained astral-tokio-tar with tar ([#1006](https://github.com/testcontainers/testcontainers-rs/pull/1006))
+
+#### Documentation
+- Complete the 0.28 to 0.29 migration guide ([#1027](https://github.com/testcontainers/testcontainers-rs/pull/1027))
+
+#### Features
+- Add standard `org.testcontainers=true` label ([#969](https://github.com/testcontainers/testcontainers-rs/pull/969))
+- Support TESTCONTAINERS_HOST_OVERRIDE for the container host ([#1014](https://github.com/testcontainers/testcontainers-rs/pull/1014))
+- [❗] Negotiate the Docker API with Bollard 0.22 ([#1019](https://github.com/testcontainers/testcontainers-rs/pull/1019))
+- [❗] `CopyDataSource` from static sources ([#941](https://github.com/testcontainers/testcontainers-rs/pull/941))
+- [❗] Introduce typed image selection and module configuration on requests ([#1025](https://github.com/testcontainers/testcontainers-rs/pull/1025))
+- [❗] Support network attachments with per-network aliases ([#1026](https://github.com/testcontainers/testcontainers-rs/pull/1026))
+
+#### Miscellaneous Tasks
+- Update russh requirement from 0.61.2 to 0.63.3 ([#983](https://github.com/testcontainers/testcontainers-rs/pull/983))
+- Update itertools requirement from 0.14 to 0.15 ([#954](https://github.com/testcontainers/testcontainers-rs/pull/954))
+- Update astral-tokio-tar requirement from 0.6.1 to 0.7.0 ([#974](https://github.com/testcontainers/testcontainers-rs/pull/974))
+- Disable unused futures default features ([#979](https://github.com/testcontainers/testcontainers-rs/pull/979))
+- Update pretty_env_logger requirement from 0.5 to 0.6 ([#1017](https://github.com/testcontainers/testcontainers-rs/pull/1017))
+- Update russh requirement from 0.63.3 to 0.64.1 ([#993](https://github.com/testcontainers/testcontainers-rs/pull/993))
+- Upgrade ferroid to v3 ([#1010](https://github.com/testcontainers/testcontainers-rs/pull/1010))
+
+#### Testing
+- Await the log consumer notification in the async runner test ([#991](https://github.com/testcontainers/testcontainers-rs/pull/991))
+
 ## [0.28.0] - 2026-08-06
 ### Details
 #### Miscellaneous Tasks
