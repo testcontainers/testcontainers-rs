@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.29.2] - 2026-12-12
+### Details
+#### Bug Fixes
+- Resolve published endpoints with matching address families ([#1032](https://github.com/testcontainers/testcontainers-rs/pull/1032))
+
 ## [0.29.1] - 2026-12-12
 ### Details
 #### Bug Fixes
