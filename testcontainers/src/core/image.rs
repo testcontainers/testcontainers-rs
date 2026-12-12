@@ -165,8 +165,9 @@ impl ContainerState {
 
     /// Returns a concrete IP address and mapped port for the test process.
     ///
-    /// Uses the same selection as [`ContainerAsync::get_endpoint`], based on this
-    /// startup snapshot. Useful for configuring advertised addresses before readiness.
+    /// Prefers IPv4 when an IPv4 address and binding exist, otherwise uses IPv6.
+    /// Uses addresses resolved when this snapshot was created, without probing
+    /// connectivity. Useful for configuring advertised addresses before readiness.
     pub fn endpoint(
         &self,
         internal_port: impl Into<ContainerPort>,

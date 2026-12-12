@@ -94,8 +94,9 @@ where
     /// Returns a concrete IP address and mapped port for connections from the test process.
     ///
     /// Prefers IPv4 when a matching address and binding exist, otherwise uses IPv6.
-    /// Does not probe connectivity. See [`ContainerAsync::get_endpoint`] for details,
-    /// including hostname handling for TLS and network namespace limitations.
+    /// Does not probe connectivity. Keep [`Self::get_host`] for TLS hostname
+    /// verification. This address is intended for clients in the test process,
+    /// rather than another container or network namespace.
     pub fn get_endpoint(
         &self,
         internal_port: impl Into<ContainerPort>,
