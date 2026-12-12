@@ -34,14 +34,21 @@ struct CreatedContainerGuard {
     id: String,
     client: Arc<Client>,
     armed: bool,
+    // Retain managed networks until container removal has completed.
+    _networks: Vec<Arc<crate::core::network::Network>>,
 }
 
 impl CreatedContainerGuard {
-    fn new(id: String, client: Arc<Client>) -> Self {
+    fn new(
+        id: String,
+        client: Arc<Client>,
+        networks: Vec<Arc<crate::core::network::Network>>,
+    ) -> Self {
         Self {
             id,
             client,
             armed: true,
+            _networks: networks,
         }
     }
 
@@ -434,7 +441,8 @@ where
         }?;
 
         // removes the container again if starting it fails or times out
-        let mut guard = CreatedContainerGuard::new(container_id.clone(), client.clone());
+        let mut guard =
+            CreatedContainerGuard::new(container_id.clone(), client.clone(), network.clone());
         container_req
             .networks
             .connect_remaining(&client, &container_id, primary_network.as_deref())
@@ -1308,9 +1316,14 @@ mod tests {
             return Ok(());
         }
         let label = format!("cancelled-async-hook-{}", std::process::id());
+        assert!(
+            !client.network_exists(&label).await?,
+            "test network already exists"
+        );
         let entered = Arc::new(tokio::sync::Notify::new());
         let request = PendingSetup(entered.clone())
             .with_label("test-name", &label)
+            .with_network(label.clone())
             .with_reuse(crate::ReuseDirective::CurrentSession)
             .pull_image()
             .await?;
@@ -1332,7 +1345,12 @@ mod tests {
                 .rm(container.id.as_deref().unwrap_or_default())
                 .await?;
         }
+        let network_exists = client.network_exists(&label).await?;
+        if network_exists {
+            client.remove_network(&label).await?;
+        }
         cancellation?;
+        assert!(!network_exists, "managed network was left behind");
         assert!(
             leftovers.is_empty(),
             "unfinished reusable containers: {leftovers:?}"
