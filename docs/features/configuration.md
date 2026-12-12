@@ -20,7 +20,10 @@ The host is resolved in the following order:
 1. Docker host from the `tc.host` property in the `~/.testcontainers.properties` file.
 2. `DOCKER_HOST` environment variable.
 3. Docker host from the "docker.host" property in the `~/.testcontainers.properties` file.
-4. Else, the default Docker socket will be returned.
+4. The first existing socket at `${XDG_RUNTIME_DIR}/.docker/run/docker.sock`,
+   `${HOME}/.docker/run/docker.sock`, `${HOME}/.docker/desktop/docker.sock`, or
+   `${XDG_RUNTIME_DIR}/docker.sock`, in that order.
+5. Else, the platform's default Docker socket will be returned.
 
 ## Container host resolution
 
@@ -32,6 +35,8 @@ The host used to reach a container's exposed ports (e.g. by `ContainerAsync::get
 4. Else, `localhost`.
 
 `TESTCONTAINERS_HOST_OVERRIDE` changes only where containers are reached, not how the Docker daemon is reached.
+Supply a hostname or IP address without a URL scheme or port. Blank values are
+ignored; other invalid values fail configuration.
 Use it when the two differ, e.g. when tests talk to a Docker-in-Docker daemon over a socket but its ports are published on another address.
 
 ## Docker authentication
@@ -67,3 +72,24 @@ systemctl --user status podman.socket
 
 export DOCKER_HOST=unix:///run/user/$UID/podman/podman.sock
 ```
+
+## Container cleanup
+
+By default, dropping or explicitly removing a container removes it from Docker.
+A failed or timed-out `start()` also removes a container it created. Set
+`TESTCONTAINERS_COMMAND=keep` before client initialization to preserve resources
+for debugging, including after a startup failure.
+
+The optional `watchdog` feature cleans up registered containers on process
+interruptions. On Unix it handles `SIGINT`, `SIGTERM`, and `SIGQUIT`. On Windows
+it handles `CTRL+C`, `CTRL+BREAK`, and console close. The first interrupt tries
+to stop containers gracefully and then removes them; a second interrupt skips
+waiting for graceful stops and force-removes them. A stop request is bounded to
+seven seconds per container, rather than imposing a deadline on all cleanup.
+Windows console close starts force removal immediately because the OS limits
+handler time. `keep` disables watchdog registration.
+
+Containers carry `org.testcontainers=true` and
+`org.testcontainers.managed-by=testcontainers` labels for tooling. The new
+standard label is not required when finding reusable containers from older
+releases.

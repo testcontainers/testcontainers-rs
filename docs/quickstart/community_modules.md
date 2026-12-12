@@ -80,5 +80,5 @@ let request = Postgres::default()
 ```
 
 Use the `testcontainers` re-export from a modules version that includes these
-APIs. See the [migration guide](../migration/0.28-to-next.md) for accessor
+APIs. See the [migration guide](../migration/0.28-to-0.29.md) for accessor
 changes and guidance for module authors.
