@@ -1,4 +1,11 @@
-use std::{fmt, net::IpAddr, pin::Pin, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio::io::{AsyncBufRead, AsyncReadExt};
 
@@ -9,7 +16,7 @@ use crate::{
         error::{ContainerMissingInfo, ExecError, Result},
         ports::Ports,
         wait::WaitStrategy,
-        CmdWaitFor, ContainerPort, ExecCommand, WaitFor,
+        CmdWaitFor, ContainerPort, EndpointError, ExecCommand, WaitFor,
     },
     TestcontainersError,
 };
@@ -37,6 +44,27 @@ impl RawContainer {
 
     pub async fn ports(&self) -> Result<Ports> {
         self.docker_client.ports(&self.id).await.map_err(Into::into)
+    }
+
+    /// Returns a concrete IP address and mapped port for connections from the test process.
+    ///
+    /// Resolves the configured host and prefers IPv4 when an IPv4 address and binding
+    /// exist, falling back to IPv6. Unlike combining [`Self::get_host`] with a mapped
+    /// port, the result cannot be re-resolved by a client to a different address family.
+    /// It does not probe connectivity or wait for the service to accept connections.
+    ///
+    /// Use [`Self::get_host`] separately when the original hostname is needed, for
+    /// example for TLS certificate verification. This address is not intended for
+    /// clients running in a different network namespace.
+    pub async fn get_endpoint(
+        &self,
+        internal_port: impl Into<ContainerPort>,
+    ) -> std::result::Result<SocketAddr, EndpointError> {
+        let host = self.get_host().await?;
+        self.ports()
+            .await?
+            .endpoint_for(&host, internal_port.into())
+            .await
     }
 
     pub(crate) async fn copy_file_from<T>(

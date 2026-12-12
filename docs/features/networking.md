@@ -73,9 +73,10 @@ remain while another managed container is using them.
 The primary attachment is configured at container creation; additional networks
 are connected before the container starts or readiness checks run. This also
 works with Docker versions that accept only one endpoint in the create request.
-Failures during connection, copying, or Docker startup remove the created
-container through the cleanup guard. Readiness failures are handled by the
-container handle; reusable containers may remain. Managed network guards are
+Failures during connection, copying, Docker startup, readiness, or initial startup
+hooks remove the created container. This includes reusable containers whose
+initial setup fails or is cancelled; only successfully initialized containers are
+kept for reuse. Managed network guards are
 released when their handles are dropped. `TESTCONTAINERS_COMMAND=keep` disables
 automatic cleanup; explicit `rm()` still removes the container.
 
@@ -115,10 +116,9 @@ async fn talks_to_web_service() -> Result<(), Box<dyn std::error::Error>> {
         .start()
         .await?;
 
-    let host = container.get_host().await?;
-    let port = container.get_host_port_ipv4(8080.tcp()).await?;
+    let endpoint = container.get_endpoint(8080.tcp()).await?;
 
-    let body = reqwest::get(format!("http://{host}:{port}/health"))
+    let body = reqwest::get(format!("http://{endpoint}/health"))
         .await?
         .text()
         .await?;
@@ -128,7 +128,39 @@ async fn talks_to_web_service() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The mapped host port is assigned dynamically. Retrieve it using `get_host_port_ipv4` or `get_host_port_ipv6`, depending on the protocol you need. If you must pin a specific host port, switch to `with_mapped_port(host_port, container_port)` instead of `with_exposed_port`.
+The mapped host port is assigned dynamically. `get_endpoint` resolves the configured
+host and returns a concrete `SocketAddr` with a mapped port of the same address
+family. It prefers IPv4 when an IPv4 address and publication exist, otherwise
+uses IPv6. Formatting a `SocketAddr` also adds the brackets required for IPv6 URLs.
+The method does not test connectivity or wait for application readiness.
+
+This avoids passing `localhost` together with an IPv4 port to a client that might
+resolve it to `::1`. It uses the configured remote Docker host or
+`TESTCONTAINERS_HOST_OVERRIDE`; it does not assume the host is local. The result
+is intended for the test process, not clients in another container or network.
+
+`get_host` and `get_host_port_ipv4` / `get_host_port_ipv6` remain available with
+unchanged behavior. The latter methods select a port mapping, but do not control
+how a client resolves a hostname. Keep the hostname when needed for TLS
+certificate verification or SNI; using the numeric endpoint in an HTTPS URL may
+require different certificates or explicit client configuration.
+
+For full control, `container.ports().await?.bindings(port)` exposes all parsed
+IP bindings in Docker inspect order. These addresses belong to the Docker host;
+unspecified addresses such as `0.0.0.0` and `::` mean all interfaces, not a remote
+connection destination. When several bindings match, `get_endpoint` prefers an
+exact address match, then a wildcard binding, then the first binding of the same
+family. Hostnames are resolved again on each call; keep the returned endpoint
+when multiple clients need to share one address.
+
+Images that need an advertised address can override `Image::exec_after_start_async`
+and await `ContainerState::endpoint(port)`. The new hook delegates to the existing
+synchronous `exec_after_start` by default; existing image implementations need no
+changes. DNS resolution runs only when an endpoint is requested.
+`ContainerState::host()` still returns the original hostname.
+
+If you must pin a specific host port, switch to
+`with_mapped_port(host_port, container_port)` instead of `with_exposed_port`.
 
 ## Exposing Host Ports to a Container
 

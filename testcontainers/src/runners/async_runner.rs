@@ -27,21 +27,28 @@ const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Removes a created container on drop, unless disarmed.
 ///
-/// Covers the window between `create_container` and the start of the container, after
-/// which the [`ContainerAsync`]'s own `Drop` takes over. Without it, a failure or a
-/// startup timeout in that window would leave the container behind.
+/// Covers creation until the container's own cleanup takes over. For reusable
+/// containers it stays armed until readiness and startup hooks finish, because
+/// their normal `Drop` deliberately preserves the container.
 struct CreatedContainerGuard {
     id: String,
     client: Arc<Client>,
     armed: bool,
+    // Retain managed networks until container removal has completed.
+    _networks: Vec<Arc<crate::core::network::Network>>,
 }
 
 impl CreatedContainerGuard {
-    fn new(id: String, client: Arc<Client>) -> Self {
+    fn new(
+        id: String,
+        client: Arc<Client>,
+        networks: Vec<Arc<crate::core::network::Network>>,
+    ) -> Self {
         Self {
             id,
             client,
             armed: true,
+            _networks: networks,
         }
     }
 
@@ -61,7 +68,7 @@ impl Drop for CreatedContainerGuard {
         let command = client.config.command();
 
         async_drop::async_drop(async move {
-            log::trace!("Container {id} was not started, cleaning up");
+            log::trace!("Container {id} did not finish startup, cleaning up");
             match command {
                 env::Command::Remove => match client.rm(&id).await {
                     // a container that is still there stays registered, so that the watchdog
@@ -71,7 +78,7 @@ impl Drop for CreatedContainerGuard {
                         crate::watchdog::unregister(&id);
                     }
                     Err(e) => {
-                        log::error!("Failed to remove container that was not started: {e}");
+                        log::error!("Failed to remove container with unfinished startup: {e}");
                     }
                 },
                 // a kept container was never registered with the watchdog
@@ -434,7 +441,8 @@ where
         }?;
 
         // removes the container again if starting it fails or times out
-        let mut guard = CreatedContainerGuard::new(container_id.clone(), client.clone());
+        let mut guard =
+            CreatedContainerGuard::new(container_id.clone(), client.clone(), network.clone());
         container_req
             .networks
             .connect_remaining(&client, &container_id, primary_network.as_deref())
@@ -457,10 +465,21 @@ where
             .startup_timeout()
             .unwrap_or(DEFAULT_STARTUP_TIMEOUT);
 
+        #[cfg(feature = "reusable-containers")]
+        let cleanup_until_ready = matches!(
+            container_req.reuse(),
+            crate::ReuseDirective::Always | crate::ReuseDirective::CurrentSession
+        );
+        #[cfg(not(feature = "reusable-containers"))]
+        let cleanup_until_ready = false;
+
         tokio::time::timeout(startup_timeout, async {
             client.start_container(&container_id).await?;
-            // from here on, the container's own `Drop` is responsible
-            guard.disarm();
+            // Normal handles own cleanup after start. Reusable handles skip cleanup,
+            // so keep the guard until their complete initial setup succeeds.
+            if !cleanup_until_ready {
+                guard.disarm();
+            }
 
             let container = ContainerAsync::new(
                 container_id,
@@ -473,9 +492,10 @@ where
             .await?;
 
             let state = ContainerState::from_container(&container).await?;
-            for cmd in container.image().exec_after_start(state)? {
+            for cmd in container.image().exec_after_start_async(state).await? {
                 container.exec(cmd).await?;
             }
+            guard.disarm();
 
             Ok(container)
         })
@@ -1226,13 +1246,14 @@ mod tests {
         }
         let test_name = format!("ready-timeout-{}", std::process::id());
 
-        let result = GenericImage::new("testcontainers/helloworld", "1.3.0")
+        let request = GenericImage::new("testcontainers/helloworld", "1.3.0")
             // never becomes ready, so the timeout expires while the container is already started
             .with_wait_for(WaitFor::message_on_stdout("this message is never printed"))
             .with_label("test-name", &test_name)
-            .with_startup_timeout(Duration::from_secs(3))
-            .start()
-            .await;
+            .with_startup_timeout(Duration::from_secs(3));
+        #[cfg(feature = "reusable-containers")]
+        let request = request.with_reuse(crate::ReuseDirective::CurrentSession);
+        let result = request.start().await;
 
         // remove what was left behind first, so that a failing test does not leak it
         let leftovers = client
@@ -1256,6 +1277,83 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "containers left behind: {leftovers:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "reusable-containers")]
+    #[tokio::test]
+    async fn cancelled_async_hook_does_not_leave_a_reusable_container() -> anyhow::Result<()> {
+        use crate::core::{ExecCommand, ImageSelection};
+
+        #[derive(Debug)]
+        struct PendingSetup(Arc<tokio::sync::Notify>);
+
+        impl Image for PendingSetup {
+            fn name(&self) -> &str {
+                "alpine"
+            }
+            fn image_selection(&self) -> ImageSelection {
+                ImageSelection::from_tag("3.19")
+            }
+            fn ready_conditions(&self) -> Vec<WaitFor> {
+                Vec::new()
+            }
+            fn cmd(&self) -> impl IntoIterator<Item = impl Into<std::borrow::Cow<'_, str>>> {
+                ["sleep", "60"]
+            }
+            async fn exec_after_start_async(
+                &self,
+                _state: ContainerState,
+            ) -> Result<Vec<ExecCommand>> {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        let client = Client::lazy_client().await?;
+        if client.config.command() != env::Command::Remove {
+            return Ok(());
+        }
+        let label = format!("cancelled-async-hook-{}", std::process::id());
+        assert!(
+            !client.network_exists(&label).await?,
+            "test network already exists"
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let request = PendingSetup(entered.clone())
+            .with_label("test-name", &label)
+            .with_network(label.clone())
+            .with_reuse(crate::ReuseDirective::CurrentSession)
+            .pull_image()
+            .await?;
+
+        let cancellation = tokio::time::timeout(Duration::from_secs(30), async {
+            let startup = request.start();
+            tokio::pin!(startup);
+            tokio::select! {
+                result = &mut startup => panic!("pending hook unexpectedly finished: {result:?}"),
+                () = entered.notified() => {}
+            }
+            // Dropping this startup future cancels a hook after it has been entered.
+        })
+        .await;
+
+        let leftovers = client.list_containers_by_label("test-name", &label).await?;
+        for container in &leftovers {
+            client
+                .rm(container.id.as_deref().unwrap_or_default())
+                .await?;
+        }
+        let network_exists = client.network_exists(&label).await?;
+        if network_exists {
+            client.remove_network(&label).await?;
+        }
+        cancellation?;
+        assert!(!network_exists, "managed network was left behind");
+        assert!(
+            leftovers.is_empty(),
+            "unfinished reusable containers: {leftovers:?}"
         );
         Ok(())
     }

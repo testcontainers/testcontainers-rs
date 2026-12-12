@@ -1,4 +1,8 @@
-use std::{collections::HashMap, net::IpAddr, num::ParseIntError};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    num::ParseIntError,
+};
 
 use bollard::models::{PortBinding, PortMap};
 
@@ -38,6 +42,7 @@ pub enum PortMappingError {
 /// The exposed ports of a running container.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Ports {
+    bindings: HashMap<ContainerPort, Vec<SocketAddr>>,
     ipv4_mapping: HashMap<ContainerPort, u16>,
     ipv6_mapping: HashMap<ContainerPort, u16>,
 }
@@ -67,6 +72,18 @@ impl Ports {
         Self::try_from(port_binding)
     }
 
+    /// Returns all published addresses for a container port, in Docker inspect order.
+    ///
+    /// These are bindings on the Docker host, not necessarily addresses that the test
+    /// process can connect to. In particular, unspecified addresses mean all interfaces.
+    /// Returns an empty slice if the port has no bindings with a valid IP and port.
+    pub fn bindings(&self, container_port: impl Into<ContainerPort>) -> &[SocketAddr] {
+        self.bindings
+            .get(&container_port.into())
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     /// Returns the host port for the given internal container's port, on the host's IPv4 interfaces.
     pub fn map_to_host_port_ipv4(&self, container_port: impl Into<ContainerPort>) -> Option<u16> {
         self.ipv4_mapping.get(&container_port.into()).cloned()
@@ -94,6 +111,7 @@ impl TryFrom<PortMap> for Ports {
     type Error = PortMappingError;
 
     fn try_from(ports: PortMap) -> Result<Self, Self::Error> {
+        let mut bindings = HashMap::<ContainerPort, Vec<SocketAddr>>::new();
         let mut ipv4_mapping = HashMap::new();
         let mut ipv6_mapping = HashMap::new();
         for (internal, external) in ports {
@@ -109,9 +127,17 @@ impl TryFrom<PortMap> for Ports {
                         .parse()
                         .map_err(PortMappingError::FailedToParseHostPort)?;
 
-                    // switch on the IP version of the `HostIp`
-                    let mapping = match binding.host_ip.map(|ip| ip.parse()) {
-                        Some(Ok(IpAddr::V4(_))) => {
+                    let ip = match binding.host_ip.and_then(|ip| ip.parse::<IpAddr>().ok()) {
+                        Some(ip) => ip,
+                        None => continue,
+                    };
+                    bindings
+                        .entry(container_port)
+                        .or_default()
+                        .push(SocketAddr::new(ip, host_port));
+
+                    let mapping = match ip {
+                        IpAddr::V4(_) => {
                             log::debug!(
                                 "Registering IPv4 port mapping: {} -> {}",
                                 container_port,
@@ -119,7 +145,7 @@ impl TryFrom<PortMap> for Ports {
                             );
                             &mut ipv4_mapping
                         }
-                        Some(Ok(IpAddr::V6(_))) => {
+                        IpAddr::V6(_) => {
                             log::debug!(
                                 "Registering IPv6 port mapping: {} -> {}",
                                 container_port,
@@ -127,7 +153,6 @@ impl TryFrom<PortMap> for Ports {
                             );
                             &mut ipv6_mapping
                         }
-                        Some(Err(_)) | None => continue,
                     };
 
                     mapping.insert(container_port, host_port);
@@ -138,6 +163,7 @@ impl TryFrom<PortMap> for Ports {
         }
 
         Ok(Self {
+            bindings,
             ipv4_mapping,
             ipv6_mapping,
         })
@@ -427,6 +453,20 @@ mod tests {
         expected_ports.ipv4_mapping.insert(8333.tcp(), 33077);
         expected_ports.ipv4_mapping.insert(18333.udp(), 33075);
 
+        for (port, addresses) in [
+            (8333.tcp(), vec!["0.0.0.0:33077", "[::]:49718"]),
+            (8332.sctp(), vec!["0.0.0.0:33078"]),
+            (18332.tcp(), vec!["0.0.0.0:33076"]),
+            (18333.udp(), vec!["0.0.0.0:33075"]),
+        ] {
+            expected_ports.bindings.insert(
+                port,
+                addresses
+                    .into_iter()
+                    .map(|address| address.parse().unwrap())
+                    .collect(),
+            );
+        }
         assert_eq!(parsed_ports, expected_ports)
     }
 }

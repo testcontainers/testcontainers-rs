@@ -10,6 +10,7 @@ pub use self::{
         CopyDataSource, CopyFileFromContainer, CopyFromContainerError, CopyToContainer,
         CopyToContainerCollection, CopyToContainerError,
     },
+    endpoint::EndpointError,
     healthcheck::Healthcheck,
     image::{
         ContainerState, ExecCommand, Image, ImageExt, ImageReference, ImageSelection,
@@ -28,6 +29,7 @@ pub mod build;
 pub mod client;
 pub(crate) mod containers;
 pub(crate) mod copy;
+mod endpoint;
 pub(crate) mod env;
 pub mod error;
 pub(crate) mod healthcheck;
