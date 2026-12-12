@@ -1,6 +1,6 @@
 # Files and Mounts
 
-Rust Testcontainers lets you seed container filesystems before startup, collect artifacts produced inside containers, and bind host paths at runtime. The APIs deliver smooth ergonomics while staying idiomatic to Rust.
+Rust Testcontainers lets you seed container filesystems before startup, collect artifacts produced inside containers, and bind host paths at runtime.
 
 ## Copying Files Into Containers (Before Startup)
 
@@ -8,33 +8,48 @@ Use `ImageExt::with_copy_to` to stage files or directories before the container 
 
 ```rust
 // Example: copying inline bytes and directories into a container
-use testcontainers::{GenericImage, WaitFor};
+use testcontainers::{core::WaitFor, GenericImage, ImageExt};
 
 let project_assets = std::path::Path::new("tests/fixtures/assets");
 let image = GenericImage::new("alpine", "latest")
     .with_wait_for(WaitFor::seconds(1))
-    .with_copy_to("/opt/app/config.yaml", br#"mode = "test""#.to_vec())
+    .with_copy_to("/opt/app/config.yaml", br#"mode = "test""#)
     .with_copy_to("/opt/app/assets", project_assets);
 ```
 
-Everything is packed into a TAR archive, preserving nested directories. The helper accepts either `Vec<u8>` or any path-like value implementing `CopyDataSource`.  
+Everything is packed into a TAR archive, preserving nested directories. Sources
+implement `Into<CopyDataSource>`: use `Path` / `PathBuf` for host files and
+directories, or `Vec<u8>`, `String`, static strings, and static byte slices or
+arrays for contents. `include_bytes!` can be passed directly without `.to_vec()`.
+A string such as `"./fixtures/secret.yaml"` is file contents; wrap it in
+`Path::new(...)` to copy a host file. Non-static borrowed buffers need an owned
+copy. Direct construction of `CopyDataSource::Data` now takes a `Cow`; see the
+[0.28 to 0.29 migration guide](../migration/0.28-to-0.29.md#copy-sources).
+
+Sparse files in directories are uploaded as regular entries for compatibility
+with Docker. Archive size therefore reflects their logical file size, including
+holes.
+
 By default, the destination path inherits the mode of the source file on Unix hosts (or falls back to `0o644` elsewhere). Use `CopyTargetOptions` when you need to override per-copy metadata such as permissions:
 
 ```rust
+use std::path::Path;
 use testcontainers::{CopyTargetOptions, GenericImage, ImageExt};
 
 let image = GenericImage::new("alpine", "latest")
     .with_copy_to(
         CopyTargetOptions::new("/opt/app/secret.yaml").with_mode(0o600),
-        "./fixtures/secret.yaml",
+        Path::new("./fixtures/secret.yaml"),
     )
     .with_copy_to(
         CopyTargetOptions::new("/opt/app/blob.bin").with_mode(0o640),
-        br"raw bytes".to_vec(),
+        br"raw bytes",
     );
 ```
 
-`CopyTargetOptions::new` wraps any path-like target and keeps backward compatibility with string literals—existing code continues to compile. Symbolic links still follow Docker’s TAR semantics; the `mode` override only applies to the final file entry recorded in the archive.
+`CopyTargetOptions::new` accepts a destination string. The `mode` override applies
+to a single file or byte source; directory copies retain their entries' source
+modes.
 
 ## Copying Files From Containers (After Execution)
 
@@ -43,17 +58,22 @@ Use `copy_file_from` to pull data produced inside the container:
 ```rust
 // Example: copying a file from a running container to the host
 use tempfile::tempdir;
-use testcontainers::{GenericImage, WaitFor};
+use testcontainers::{core::WaitFor, runners::AsyncRunner, GenericImage, ImageExt};
 
 #[tokio::test]
 async fn copy_example() -> anyhow::Result<()> {
     let container = GenericImage::new("alpine", "latest")
-        .with_cmd(["sh", "-c", "echo '42' > /tmp/result.txt && sleep 10"])
-        .with_wait_for(WaitFor::seconds(1))
+        .with_wait_for(WaitFor::message_on_stdout("result-file-ready"))
+        .with_cmd([
+            "sh",
+            "-c",
+            "echo '42' > /tmp/result.txt && echo result-file-ready && sleep 10",
+        ])
         .start()
         .await?;
 
-    let destination = tempdir()?.path().join("result.txt");
+    let destination_dir = tempdir()?;
+    let destination = destination_dir.path().join("result.txt");
     container
         .copy_file_from("/tmp/result.txt", destination.as_path())
         .await?;
@@ -78,13 +98,10 @@ When a bind or tmpfs mount fits better than copy semantics, use the `Mount` help
 
 ```rust
 // Example: mounting a host directory for read/write access
-use std::path::Path;
-use testcontainers::core::{mounts::Mount, AccessMode, MountType};
+use testcontainers::{core::{AccessMode, Mount}, GenericImage, ImageExt};
 
-let host_data = Path::new("/var/tmp/integration-data");
-let mount = Mount::bind(host_data, "/workspace")
-    .with_mode(AccessMode::ReadWrite)
-    .with_type(MountType::Bind);
+let mount = Mount::bind_mount("/var/tmp/integration-data", "/workspace")
+    .with_access_mode(AccessMode::ReadWrite);
 
 let image = GenericImage::new("python", "3.13")
     .with_mount(mount)

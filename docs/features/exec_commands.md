@@ -22,7 +22,7 @@ but before the `Image::ready_conditions` are awaited for.
 
 Here we will focus on the first option, which is the most common one.
 The method expects an [ExecCommand] struct,
-and returns an [ExecResult](or [SyncExecResult]) struct.
+and returns an [ExecResult] (or [SyncExecResult]) struct.
 
 ## [ExecCommand]
 
@@ -69,3 +69,10 @@ let stderr = result.stderr_to_vec().await?;
 [CmdWaitFor]: https://docs.rs/testcontainers/latest/testcontainers/core/enum.CmdWaitFor.html
 [ExecResult]: https://docs.rs/testcontainers/latest/testcontainers/core/struct.ExecResult.html
 [SyncExecResult]: https://docs.rs/testcontainers/latest/testcontainers/core/struct.SyncExecResult.html
+
+## Pausing and resuming containers
+
+`ContainerAsync::pause()` and `unpause()` are asynchronous and require `.await`.
+With the `blocking` feature, `Container::pause()` and `unpause()` block and return
+`Result<()>` directly; do not await them. See the
+[0.28 to 0.29 migration guide](../migration/0.28-to-0.29.md#blocking-pause-and-unpause).

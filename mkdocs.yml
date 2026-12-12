@@ -50,7 +50,7 @@ nav:
       - features/building_images.md
       - features/docker_compose.md
   - Migration:
-      - migration/0.28-to-next.md
+      - "0.28 → 0.29": migration/0.28-to-0.29.md
   - System Requirements:
       - system_requirements/docker.md
   - Contributing:

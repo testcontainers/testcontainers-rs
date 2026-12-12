@@ -73,9 +73,11 @@ remain while another managed container is using them.
 The primary attachment is configured at container creation; additional networks
 are connected before the container starts or readiness checks run. This also
 works with Docker versions that accept only one endpoint in the create request.
-If creation, connection, copying, or startup fails, the existing cleanup guard
-removes the created container; managed network guards are released afterwards.
-`TESTCONTAINERS_COMMAND=keep` preserves resources as usual.
+Failures during connection, copying, or Docker startup remove the created
+container through the cleanup guard. Readiness failures are handled by the
+container handle; reusable containers may remain. Managed network guards are
+released when their handles are dropped. `TESTCONTAINERS_COMMAND=keep` disables
+automatic cleanup; explicit `rm()` still removes the container.
 
 For `host-port-exposure`, the SSH sidecar uses the first configured network; the
 application can have additional attachments. The existing restrictions on host
@@ -91,7 +93,7 @@ networks and aliases are allowed. Missing networks or aliases produce
 existing container. Remove it or choose a different reuse identity to change
 these settings. No network resources are created for a rejected reuse request.
 
-See the [release migration guide](../migration/0.28-to-next.md#network-attachments)
+See the [release migration guide](../migration/0.28-to-0.29.md#network-attachments)
 for signature changes and generic wrappers.
 
 ## Exposing Container Ports to the Host
@@ -102,7 +104,7 @@ Calling `with_exposed_port` on an image request asks the container runtime to pu
 use testcontainers::{
     core::{IntoContainerPort, WaitFor},
     runners::AsyncRunner,
-    GenericImage,
+    GenericImage, ImageExt,
 };
 
 #[tokio::test]
@@ -113,8 +115,8 @@ async fn talks_to_web_service() -> Result<(), Box<dyn std::error::Error>> {
         .start()
         .await?;
 
-    let host = container.get_host()?;
-    let port = container.get_host_port_ipv4(8080.tcp())?;
+    let host = container.get_host().await?;
+    let port = container.get_host_port_ipv4(8080.tcp()).await?;
 
     let body = reqwest::get(format!("http://{host}:{port}/health"))
         .await?
@@ -154,7 +156,7 @@ use std::thread;
 use testcontainers::{
     core::{ExecCommand, IntoContainerPort},
     runners::AsyncRunner,
-    GenericImage,
+    GenericImage, ImageExt,
 };
 
 const HOST_ALIAS: &str = "host.testcontainers.internal";
