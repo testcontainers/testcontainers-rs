@@ -73,9 +73,11 @@ remain while another managed container is using them.
 The primary attachment is configured at container creation; additional networks
 are connected before the container starts or readiness checks run. This also
 works with Docker versions that accept only one endpoint in the create request.
-If creation, connection, copying, or startup fails, the existing cleanup guard
-removes the created container; managed network guards are released afterwards.
-`TESTCONTAINERS_COMMAND=keep` preserves resources as usual.
+Failures during connection, copying, or Docker startup remove the created
+container through the cleanup guard. Readiness failures are handled by the
+container handle; reusable containers may remain. Managed network guards are
+released when their handles are dropped. `TESTCONTAINERS_COMMAND=keep` disables
+automatic cleanup; explicit `rm()` still removes the container.
 
 For `host-port-exposure`, the SSH sidecar uses the first configured network; the
 application can have additional attachments. The existing restrictions on host

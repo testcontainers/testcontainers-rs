@@ -20,9 +20,10 @@ The host is resolved in the following order:
 1. Docker host from the `tc.host` property in the `~/.testcontainers.properties` file.
 2. `DOCKER_HOST` environment variable.
 3. Docker host from the "docker.host" property in the `~/.testcontainers.properties` file.
-4. The first existing socket at `${XDG_RUNTIME_DIR}/.docker/run/docker.sock`,
-   `${HOME}/.docker/run/docker.sock`, `${HOME}/.docker/desktop/docker.sock`, or
-   `${XDG_RUNTIME_DIR}/docker.sock`, in that order.
+4. On Unix, the first existing socket at `/var/run/docker.sock`,
+   `${XDG_RUNTIME_DIR}/.docker/run/docker.sock`, `${HOME}/.docker/run/docker.sock`,
+   `${HOME}/.docker/desktop/docker.sock`, or `${XDG_RUNTIME_DIR}/docker.sock`,
+   in that order.
 5. Else, the platform's default Docker socket will be returned.
 
 ## Container host resolution
@@ -35,8 +36,9 @@ The host used to reach a container's exposed ports (e.g. by `ContainerAsync::get
 4. Else, `localhost`.
 
 `TESTCONTAINERS_HOST_OVERRIDE` changes only where containers are reached, not how the Docker daemon is reached.
-Supply a hostname or IP address without a URL scheme or port. Blank values are
-ignored; other invalid values fail configuration.
+Supply a hostname or IP address without a URL scheme or port. Enclose IPv6
+addresses in brackets, for example `[::1]`. Blank values are ignored; other
+invalid values fail configuration.
 Use it when the two differ, e.g. when tests talk to a Docker-in-Docker daemon over a socket but its ports are published on another address.
 
 ## Docker authentication
@@ -75,10 +77,12 @@ export DOCKER_HOST=unix:///run/user/$UID/podman/podman.sock
 
 ## Container cleanup
 
-By default, dropping or explicitly removing a container removes it from Docker.
-A failed or timed-out `start()` also removes a container it created. Set
-`TESTCONTAINERS_COMMAND=keep` before client initialization to preserve resources
-for debugging, including after a startup failure.
+By default, non-reusable containers are removed when dropped or when `start()`
+fails or times out. A reusable container may remain after a readiness failure
+or timeout. Set `TESTCONTAINERS_COMMAND=keep` before client initialization to
+disable automatic cleanup for debugging, including after a startup failure.
+An explicit `rm()` still removes the container and its anonymous volumes, even
+with `keep` or reuse enabled.
 
 The optional `watchdog` feature cleans up registered containers on process
 interruptions. On Unix it handles `SIGINT`, `SIGTERM`, and `SIGQUIT`. On Windows

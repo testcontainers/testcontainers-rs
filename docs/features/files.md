@@ -63,8 +63,8 @@ use testcontainers::{core::WaitFor, runners::AsyncRunner, GenericImage, ImageExt
 #[tokio::test]
 async fn copy_example() -> anyhow::Result<()> {
     let container = GenericImage::new("alpine", "latest")
-        .with_cmd(["sh", "-c", "echo '42' > /tmp/result.txt && sleep 10"])
         .with_wait_for(WaitFor::seconds(1))
+        .with_cmd(["sh", "-c", "echo '42' > /tmp/result.txt && sleep 10"])
         .start()
         .await?;
 
