@@ -84,21 +84,21 @@ async fn test_redis() -> Result<(), Box<dyn std::error::Error + 'static>> {
     let container = GenericImage::new("redis", "7.2.4")
         .with_exposed_port(6379.tcp())
         .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
-        .start()?
-        .await;
-    let host = container.get_host()?;
-    let host_port = container.get_host_port_ipv4(REDIS_PORT)?;
+        .start()
+        .await?;
+    let endpoint = container.get_endpoint(6379.tcp()).await?;
 
-    let url = format!("redis://{host}:{host_port}");
-    let client = redis::Client::open(url.as_ref())?;
+    let url = format!("redis://{endpoint}");
+    let client = Client::open(url)?;
     // do something with the client
+    Ok(())
 }
 ```
 
-* `get_host` returns the host that this container may be reached on (may not be the local machine).
-  In most of the cases it will be `localhost`.
-* `get_host_port_ipv4` returns the mapped host port for an internal port of this docker container.
-  In this case it returns the port that was exposed by the container.
+`get_endpoint` (available since 0.29.2) returns a concrete IP address and the
+matching mapped port for the test process. It supports remote Docker hosts and
+prefers IPv4 when available, otherwise IPv6. See [networking](../features/networking.md)
+for hostname handling, TLS, and access to individual port bindings.
 
 ## 5. Run the test
 

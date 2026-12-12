@@ -21,12 +21,14 @@ use testcontainers_modules::{postgres, testcontainers::runners::SyncRunner};
 #[test]
 fn test_with_postgres() {
     let container = postgres::Postgres::default().start().unwrap();
-    let host_port = container.get_host_port_ipv4(5432).unwrap();
+    let endpoint = container.get_endpoint(5432).unwrap();
     let connection_string = &format!(
-        "postgres://postgres:postgres@127.0.0.1:{host_port}/postgres",
+        "postgres://postgres:postgres@{endpoint}/postgres",
     );
 }
 ```
+
+The `get_endpoint` method requires core testcontainers 0.29.2 or later.
 
 > You don't need to explicitly depend on `testcontainers` as it's re-exported dependency
 > of `testcontainers-modules` with aligned version between these crates.

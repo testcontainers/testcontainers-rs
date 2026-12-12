@@ -1,4 +1,9 @@
-use std::{borrow::Cow, fmt::Debug};
+use std::{
+    borrow::Cow,
+    fmt::Debug,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 pub use exec::ExecCommand;
 pub use image_ext::ImageExt;
@@ -9,10 +14,11 @@ use url::Host;
 use crate::{
     core::{
         copy::CopyToContainer,
+        endpoint::resolve_host,
         error::Result,
         mounts::Mount,
         ports::{ContainerPort, Ports},
-        WaitFor,
+        EndpointError, WaitFor,
     },
     ContainerAsync, TestcontainersError,
 };
@@ -127,6 +133,7 @@ pub struct ContainerState {
     id: String,
     host: Host,
     ports: Ports,
+    resolved_host: std::result::Result<Vec<IpAddr>, Arc<std::io::Error>>,
 }
 
 impl ContainerState {
@@ -134,15 +141,49 @@ impl ContainerState {
     where
         I: Image,
     {
+        let host = container.get_host().await?;
+        let ports = container.ports().await?;
+        // Hooks are synchronous, so resolve here and defer resolution errors until
+        // a hook requests an endpoint. Existing hooks can still use the hostname.
+        let resolved_host = resolve_host(&host).await.map_err(Arc::new);
         Ok(Self {
             id: container.id().into(),
-            host: container.get_host().await?,
-            ports: container.ports().await?,
+            host,
+            ports,
+            resolved_host,
         })
     }
 
     pub fn host(&self) -> &Host {
         &self.host
+    }
+
+    /// Returns all port mappings captured in this startup snapshot.
+    pub fn ports(&self) -> &Ports {
+        &self.ports
+    }
+
+    /// Returns a concrete IP address and mapped port for the test process.
+    ///
+    /// Uses the same selection as [`ContainerAsync::get_endpoint`], based on this
+    /// startup snapshot. Useful for configuring advertised addresses before readiness.
+    pub fn endpoint(
+        &self,
+        internal_port: impl Into<ContainerPort>,
+    ) -> std::result::Result<SocketAddr, EndpointError> {
+        let port = internal_port.into();
+        if self.ports.bindings(port).is_empty() {
+            return Err(EndpointError::PortNotPublished { port });
+        }
+        let addresses =
+            self.resolved_host
+                .as_ref()
+                .map_err(|source| EndpointError::ResolveHost {
+                    host: self.host.clone(),
+                    source: Arc::clone(source),
+                })?;
+        self.ports
+            .endpoint_for_addresses(&self.host, port, addresses)
     }
 
     /// Returns the host port for the given internal container's port (`IPv4`).

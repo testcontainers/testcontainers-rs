@@ -1,7 +1,15 @@
-use std::{fmt, io::BufRead, net::IpAddr, sync::Arc};
+use std::{
+    fmt,
+    io::BufRead,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 use crate::{
-    core::{copy::CopyFileFromContainer, error::Result, ports::Ports, ContainerPort, ExecCommand},
+    core::{
+        copy::CopyFileFromContainer, error::Result, ports::Ports, ContainerPort, EndpointError,
+        ExecCommand,
+    },
     ContainerAsync, Image,
 };
 
@@ -81,6 +89,19 @@ where
 
     pub fn ports(&self) -> Result<Ports> {
         self.rt().block_on(self.async_impl().ports())
+    }
+
+    /// Returns a concrete IP address and mapped port for connections from the test process.
+    ///
+    /// Prefers IPv4 when a matching address and binding exist, otherwise uses IPv6.
+    /// Does not probe connectivity. See [`ContainerAsync::get_endpoint`] for details,
+    /// including hostname handling for TLS and network namespace limitations.
+    pub fn get_endpoint(
+        &self,
+        internal_port: impl Into<ContainerPort>,
+    ) -> std::result::Result<SocketAddr, EndpointError> {
+        self.rt()
+            .block_on(self.async_impl().get_endpoint(internal_port))
     }
 
     /// Returns the mapped host port for an internal port of this docker container, on the host's
