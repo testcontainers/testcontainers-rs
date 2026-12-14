@@ -1,7 +1,5 @@
 use std::{fmt, ops::Deref, sync::Arc};
 
-use tokio_stream::StreamExt;
-
 #[cfg(feature = "host-port-exposure")]
 use super::host::HostPortExposure;
 use crate::{
@@ -11,6 +9,10 @@ use crate::{
     },
     ContainerRequest, Image,
 };
+
+mod log_consumer;
+
+use self::log_consumer::LogConsumerTask;
 
 pub(super) mod exec;
 pub(crate) mod raw;
@@ -36,6 +38,7 @@ pub struct ContainerAsync<I: Image> {
     image: ContainerRequest<I>,
     network: Vec<Arc<Network>>,
     dropped: bool,
+    log_task: Option<LogConsumerTask>,
     #[cfg(feature = "host-port-exposure")]
     host_port_exposure: Option<HostPortExposure>,
     #[cfg(feature = "reusable-containers")]
@@ -63,7 +66,7 @@ where
             network,
             #[cfg(feature = "host-port-exposure")]
             host_port_exposure,
-        );
+        )?;
         let state = ContainerState::from_container(&container).await?;
         for cmd in container.image().exec_before_ready(state)? {
             container.exec(cmd).await?;
@@ -78,16 +81,17 @@ where
         mut container_req: ContainerRequest<I>,
         network: Vec<Arc<Network>>,
         #[cfg(feature = "host-port-exposure")] host_port_exposure: Option<HostPortExposure>,
-    ) -> ContainerAsync<I> {
+    ) -> Result<ContainerAsync<I>> {
         #[cfg(feature = "reusable-containers")]
         let reuse = container_req.reuse();
 
         let log_consumers = std::mem::take(&mut container_req.log_consumers);
-        let container = ContainerAsync {
+        let mut container = ContainerAsync {
             raw: raw::RawContainer::new(id, docker_client),
             image: container_req,
             network,
             dropped: false,
+            log_task: None,
             #[cfg(feature = "host-port-exposure")]
             host_port_exposure,
             #[cfg(feature = "reusable-containers")]
@@ -95,28 +99,17 @@ where
         };
 
         if !log_consumers.is_empty() {
-            let mut logs = container.docker_client().logs(container.id(), true);
-            let container_id = container.id().to_string();
-            tokio::spawn(async move {
-                while let Some(result) = logs.next().await {
-                    match result {
-                        Ok(record) => {
-                            for consumer in &log_consumers {
-                                consumer.accept(&record).await;
-                                tokio::task::yield_now().await;
-                            }
-                        }
-                        Err(err) => {
-                            log::warn!(
-                                "Failed to read log frame for container {container_id}: {err}",
-                            );
-                        }
-                    }
-                }
-            });
+            container.log_task = Some(
+                LogConsumerTask::start(
+                    container.docker_client().clone(),
+                    container.id().to_owned(),
+                    log_consumers,
+                )
+                .map_err(crate::TestcontainersError::other)?,
+            );
         }
 
-        container
+        Ok(container)
     }
 
     /// Returns a reference to the [`Image`] of this container.
@@ -201,16 +194,62 @@ where
         self.raw.copy_file_from(container_path, target).await
     }
 
+    fn cleanup(&mut self) -> ContainerCleanup {
+        ContainerCleanup {
+            id: self.id().to_owned(),
+            client: self.docker_client().clone(),
+            logs: self.log_task.take(),
+        }
+    }
+
     /// Removes the container.
+    ///
+    /// When log consumers are configured, force-stops the container and waits up to five
+    /// seconds for pending log delivery before removing it. A slow or failed
+    /// consumer does not prevent removal.
     pub async fn rm(mut self) -> Result<()> {
         log::debug!("Deleting docker container {}", self.id());
 
-        self.raw.docker_client().rm(self.id()).await?;
+        self.cleanup().remove().await?;
 
         #[cfg(feature = "watchdog")]
         crate::watchdog::unregister(self.id());
 
         self.dropped = true;
+        Ok(())
+    }
+}
+
+struct ContainerCleanup {
+    id: String,
+    client: Arc<Client>,
+    logs: Option<LogConsumerTask>,
+}
+
+impl ContainerCleanup {
+    async fn remove(self) -> Result<()> {
+        if let Some(logs) = self.logs {
+            // Keep the existing forced-removal semantics; first close the log stream
+            // while the container and its buffered Docker logs still exist.
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.client.stop(&self.id, Some(0)),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => log::debug!(
+                    "Failed to stop container {} before draining logs: {error}",
+                    self.id
+                ),
+                Err(_) => log::warn!(
+                    "Timed out stopping container {} before draining logs",
+                    self.id
+                ),
+            }
+            logs.drain().await;
+        }
+        self.client.rm(&self.id).await?;
         Ok(())
     }
 }
@@ -267,14 +306,14 @@ where
 
         if !self.dropped {
             let id = self.id().to_string();
-            let client = self.docker_client().clone();
             let command = self.docker_client().config.command();
+            let cleanup = self.cleanup();
 
             let drop_task = async move {
                 log::trace!("Drop was called for container {id}, cleaning up");
                 match command {
                     env::Command::Remove => {
-                        if let Err(e) = client.rm(&id).await {
+                        if let Err(e) = cleanup.remove().await {
                             log::error!("Failed to remove container on drop: {}", e);
                         }
                     }

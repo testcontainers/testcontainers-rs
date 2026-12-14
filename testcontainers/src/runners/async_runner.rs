@@ -228,14 +228,14 @@ where
 
                     let network = container_req.networks.resolve(&client).await?;
 
-                    return Ok(ContainerAsync::construct(
+                    return ContainerAsync::construct(
                         container_info.id,
                         client,
                         container_req,
                         network,
                         #[cfg(feature = "host-port-exposure")]
                         host_port_exposure,
-                    ));
+                    );
                 }
             }
         }
