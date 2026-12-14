@@ -76,7 +76,9 @@ impl Ports {
     ///
     /// These are bindings on the Docker host, not necessarily addresses that the test
     /// process can connect to. In particular, unspecified addresses mean all interfaces.
-    /// Returns an empty slice if the port has no bindings with a valid IP and port.
+    /// Empty or missing host IPs are treated as IPv4 wildcard bindings for compatibility
+    /// with Podman responses. Malformed nonempty IPs are ignored.
+    /// Returns an empty slice if the port has no usable IP and port bindings.
     pub fn bindings(&self, container_port: impl Into<ContainerPort>) -> &[SocketAddr] {
         self.bindings
             .get(&container_port.into())
@@ -127,9 +129,14 @@ impl TryFrom<PortMap> for Ports {
                         .parse()
                         .map_err(PortMappingError::FailedToParseHostPort)?;
 
-                    let ip = match binding.host_ip.and_then(|ip| ip.parse::<IpAddr>().ok()) {
-                        Some(ip) => ip,
-                        None => continue,
+                    // Preserve unspecified Podman bindings as IPv4 wildcards rather
+                    // than losing the port or assuming an IPv6 binding exists.
+                    let ip = match binding.host_ip.as_deref() {
+                        None | Some("") => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                        Some(ip) => match ip.parse::<IpAddr>() {
+                            Ok(ip) => ip,
+                            Err(_) => continue,
+                        },
                     };
                     bindings
                         .entry(container_port)
@@ -204,6 +211,40 @@ mod tests {
     use bollard::models::ContainerInspectResponse;
 
     use super::*;
+
+    #[test]
+    fn podman_empty_or_missing_host_ip_preserves_the_published_ipv4_port() {
+        for host_ip in [Some(String::new()), None] {
+            let ports = Ports::try_from(PortMap::from([(
+                "6379/tcp".into(),
+                Some(vec![PortBinding {
+                    host_ip,
+                    host_port: Some("44971".into()),
+                }]),
+            )]))
+            .unwrap();
+            assert_eq!(ports.map_to_host_port_ipv4(6379), Some(44971));
+            assert_eq!(ports.map_to_host_port_ipv6(6379), None);
+            assert_eq!(
+                ports.bindings(6379),
+                &["0.0.0.0:44971".parse::<SocketAddr>().unwrap()]
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_nonempty_host_ip_is_not_treated_as_a_wildcard() {
+        let ports = Ports::try_from(PortMap::from([(
+            "6379/tcp".into(),
+            Some(vec![PortBinding {
+                host_ip: Some("not-an-ip".into()),
+                host_port: Some("44971".into()),
+            }]),
+        )]))
+        .unwrap();
+        assert!(ports.bindings(6379).is_empty());
+        assert_eq!(ports.map_to_host_port_ipv4(6379), None);
+    }
 
     #[test]
     fn can_deserialize_docker_inspect_response_into_api_ports() {

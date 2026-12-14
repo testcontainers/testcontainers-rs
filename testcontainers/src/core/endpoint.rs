@@ -137,6 +137,33 @@ mod tests {
     }
 
     #[test]
+    fn podman_empty_host_ip_supports_endpoints_without_inventing_ipv6_bindings() {
+        let ports = Ports::try_from(PortMap::from([(
+            "8080/tcp".into(),
+            Some(vec![PortBinding {
+                host_ip: Some(String::new()),
+                host_port: Some("32000".into()),
+            }]),
+        )]))
+        .unwrap();
+        let host = Host::Domain("localhost".into());
+        assert_eq!(
+            ports
+                .endpoint_for_addresses(
+                    &host,
+                    8080.into(),
+                    &["::1".parse().unwrap(), "127.0.0.1".parse().unwrap()]
+                )
+                .unwrap(),
+            "127.0.0.1:32000".parse::<SocketAddr>().unwrap()
+        );
+        assert!(matches!(
+            ports.endpoint_for_addresses(&host, 8080.into(), &["::1".parse().unwrap()]),
+            Err(EndpointError::NoMatchingBinding { .. })
+        ));
+    }
+
+    #[test]
     fn ipv4_only_mapping_ignores_ipv6_dns_preference() {
         assert_eq!(
             select(&["0.0.0.0:32000"], &["::1", "127.0.0.1"]).unwrap(),
