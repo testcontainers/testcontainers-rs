@@ -213,6 +213,30 @@ async fn stalled_consumer_does_not_prevent_removal() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn daemon_auto_removal_is_successful_cleanup() -> anyhow::Result<()> {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let container = image()
+        .with_cmd(COMMAND)
+        .with_host_config_modifier(|config| config.auto_remove = Some(true))
+        .with_log_consumer(StalledConsumer(entered.clone()))
+        .start()
+        .await?;
+    tokio::time::timeout(Duration::from_secs(10), entered.notified()).await?;
+    let id = container.id().to_owned();
+    tokio::time::timeout(Duration::from_secs(15), container.rm()).await??;
+    let docker = testcontainers::core::client::docker_client_instance().await?;
+    let error = docker.inspect_container(&id, None).await.unwrap_err();
+    assert!(matches!(
+        error,
+        testcontainers::bollard::errors::Error::DockerResponseServerError {
+            status_code: 404,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn panicking_consumer_does_not_prevent_removal() -> anyhow::Result<()> {
     let container = image()
         .with_cmd(COMMAND)

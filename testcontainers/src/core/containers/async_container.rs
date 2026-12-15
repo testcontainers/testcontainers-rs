@@ -5,8 +5,13 @@ use self::log_consumer::LogConsumerTask;
 use super::host::HostPortExposure;
 use crate::{
     core::{
-        async_drop, client::Client, copy::CopyFileFromContainer, env, error::Result,
-        network::Network, ContainerState,
+        async_drop,
+        client::{Client, ClientError},
+        copy::CopyFileFromContainer,
+        env,
+        error::Result,
+        network::Network,
+        ContainerState,
     },
     ContainerRequest, Image,
 };
@@ -247,8 +252,16 @@ impl ContainerCleanup {
             }
             logs.drain(&self.id).await;
         }
-        self.client.rm(&self.id).await?;
-        Ok(())
+        match self.client.rm(&self.id).await {
+            Ok(()) => Ok(()),
+            // Docker may have removed the container after stop when AutoRemove is enabled.
+            Err(ClientError::RemoveContainer(
+                bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                },
+            )) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
