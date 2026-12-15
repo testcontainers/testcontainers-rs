@@ -13,11 +13,11 @@ use futures::future::join_all;
 use testcontainers::{
     core::{
         error::{Result as ContainerResult, WaitContainerError},
-        CmdWaitFor, ContainerState, ExecCommand, ImageSelection, WaitFor,
+        CmdWaitFor, ContainerState, ExecCommand, ImageSelection, ReuseError, WaitFor,
     },
-    runners::AsyncRunner,
-    ContainerAsync, ContainerRequest, GenericImage, Image, ImageExt, ReuseDirective,
-    TestcontainersError,
+    runners::{AsyncBuilder, AsyncRunner},
+    ContainerAsync, ContainerRequest, GenericBuildableImage, GenericImage, Image, ImageExt,
+    ReuseDirective, TestcontainersError,
 };
 use tokio::sync::Notify;
 
@@ -155,7 +155,8 @@ async fn explicit_name_rejects_incompatible_configuration() -> anyhow::Result<()
             drop(container);
             false
         }
-        Err(_) => true,
+        Err(TestcontainersError::Reuse(ReuseError::Conflict { name })) => name == scope,
+        Err(_) => false,
     };
     let docker = testcontainers::core::client::docker_client_instance().await?;
     let running = docker
@@ -348,8 +349,10 @@ async fn copied_contents_are_uploaded_and_part_of_reuse_identity() -> anyhow::Re
 #[derive(Debug, Default)]
 struct RestartHooks {
     before_ready: AtomicUsize,
+    before_ready_entered: Notify,
     after_start: AtomicUsize,
     fail_after_start: AtomicBool,
+    gate_ready: AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -374,6 +377,8 @@ impl Image for RestartImage {
             "-c",
             "echo waiting > /tmp/startup-state; \
              while [ \"$(cat /tmp/startup-state)\" != go ]; do sleep 0.01; done; \
+             echo blocked > /tmp/startup-state; \
+             while test -f /tmp/log-gate; do sleep 0.01; done; \
              sleep 0.3; touch /tmp/ready-marker; echo ready > /tmp/startup-state; \
              echo READY; exec sleep 300",
         ]
@@ -381,11 +386,19 @@ impl Image for RestartImage {
 
     fn exec_before_ready(&self, _state: ContainerState) -> ContainerResult<Vec<ExecCommand>> {
         self.0.before_ready.fetch_add(1, Ordering::SeqCst);
+        self.0.before_ready_entered.notify_one();
+        let gate = if self.0.gate_ready.load(Ordering::SeqCst) {
+            "touch /tmp/log-gate"
+        } else {
+            "rm -f /tmp/log-gate"
+        };
         Ok(vec![ExecCommand::new([
-            "sh",
-            "-c",
-            "while [ \"$(cat /tmp/startup-state 2>/dev/null)\" != waiting ]; do sleep 0.01; done; \
-             rm -f /tmp/ready-marker; echo go > /tmp/startup-state",
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!(
+                "while [ \"$(cat /tmp/startup-state 2>/dev/null)\" != waiting ]; do sleep 0.01; done; \
+                 rm -f /tmp/ready-marker; {gate}; echo go > /tmp/startup-state"
+            ),
         ])
         .with_cmd_ready_condition(CmdWaitFor::exit_code(0))])
     }
@@ -454,10 +467,33 @@ async fn restarted_container_waits_for_new_logs_and_runs_hooks_once_per_start() 
             .with_startup_timeout(Duration::from_secs(20))
     };
     let first = request().start().await?;
+    hooks.before_ready_entered.notified().await;
     first.stop().await?;
-    let restarted = request().start().await?;
-    let reused_running = request().start().await?;
-    let same_id = first.id() == restarted.id() && first.id() == reused_running.id();
+    hooks.gate_ready.store(true, Ordering::SeqCst);
+    let mut restarting = tokio::spawn(request().start());
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        hooks.before_ready_entered.notified(),
+    )
+    .await?;
+    first.exec(
+        ExecCommand::new(["sh", "-c", "while [ \"$(cat /tmp/startup-state 2>/dev/null)\" != blocked ]; do sleep 0.01; done"])
+            .with_cmd_ready_condition(CmdWaitFor::exit_code(0))
+    ).await?;
+    let early = tokio::time::timeout(Duration::from_millis(100), &mut restarting)
+        .await
+        .ok();
+    let waited = early.is_none();
+    first
+        .exec(
+            ExecCommand::new(["rm", "-f", "/tmp/log-gate"])
+                .with_cmd_ready_condition(CmdWaitFor::exit_code(0)),
+        )
+        .await?;
+    let restarted = match early {
+        Some(result) => result??,
+        None => restarting.await??,
+    };
     let marker_present = restarted
         .exec(
             ExecCommand::new(["test", "-f", "/tmp/ready-marker"])
@@ -465,8 +501,14 @@ async fn restarted_container_waits_for_new_logs_and_runs_hooks_once_per_start() 
         )
         .await
         .is_ok();
+    let reused_running = request().start().await?;
+    let same_id = first.id() == restarted.id() && first.id() == reused_running.id();
     remove_all(vec![first, restarted, reused_running]).await?;
     assert!(same_id);
+    assert!(
+        waited,
+        "restart must wait for the gated READY of the new run"
+    );
     assert!(
         marker_present,
         "previous-run READY must not satisfy a restart"
@@ -539,7 +581,8 @@ async fn legacy_named_container_without_identity_is_not_adopted() -> anyhow::Res
             drop(container);
             false
         }
-        Err(_) => true,
+        Err(TestcontainersError::Reuse(ReuseError::Conflict { name })) => name == scope,
+        Err(_) => false,
     };
     let docker = testcontainers::core::client::docker_client_instance().await?;
     let running = docker
@@ -575,7 +618,8 @@ async fn explicit_name_does_not_adopt_a_different_reuse_scope() -> anyhow::Resul
                 drop(container);
                 false
             }
-            Err(_) => true,
+            Err(TestcontainersError::Reuse(ReuseError::Conflict { name })) => name == scope,
+            Err(_) => false,
         };
         let docker = testcontainers::core::client::docker_client_instance().await?;
         let running = docker
@@ -589,6 +633,116 @@ async fn explicit_name_does_not_adopt_a_different_reuse_scope() -> anyhow::Resul
             "reuse scopes must not silently replace each other"
         );
         assert_eq!(running, Some(true));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn immediate_ready_survives_restart_and_running_acquisition() -> anyhow::Result<()> {
+    let scope = scope();
+    let first = image(&scope).start().await?;
+    first.stop().await?;
+    let restarted = image(&scope)
+        .with_startup_timeout(Duration::from_secs(20))
+        .start()
+        .await?;
+    let borrower = image(&scope)
+        .with_startup_timeout(Duration::from_secs(20))
+        .start()
+        .await?;
+    let same = first.id() == restarted.id() && first.id() == borrower.id();
+    remove_all(vec![first, restarted, borrower]).await?;
+    assert!(same);
+    Ok(())
+}
+
+#[tokio::test]
+async fn persistent_scope_overrides_an_inherited_session_label() -> anyhow::Result<()> {
+    let scope = scope();
+    let built = GenericBuildableImage::new(&scope, "test")
+        .with_dockerfile_string(
+            "FROM alpine:3.22\nLABEL org.testcontainers.session-id=image-default\n",
+        )
+        .build_image()
+        .await?;
+    let request = || {
+        built
+            .clone()
+            .with_wait_for(WaitFor::message_on_stdout("READY"))
+            .with_cmd(COMMAND)
+            .with_reuse(ReuseDirective::Always)
+    };
+    let first = request().start().await?;
+    let second = request().start().await?;
+    let same = first.id() == second.id();
+    remove_all(vec![first, second]).await?;
+    testcontainers::core::client::docker_client_instance()
+        .await?
+        .remove_image(
+            &format!("{scope}:test"),
+            None::<testcontainers::bollard::query_parameters::RemoveImageOptions>,
+            None,
+        )
+        .await?;
+    assert!(same);
+    Ok(())
+}
+
+#[tokio::test]
+async fn lock_wait_and_readiness_share_one_timeout_budget() -> anyhow::Result<()> {
+    // Exercise both acquiring the original and creating after its cancelled startup.
+    for cancel_creator in [false, true] {
+        let scope = scope();
+        let hook = Arc::new(StartupHook::default());
+        let creator = tokio::spawn(
+            HookImage(hook.clone())
+                .with_label(SCOPE_LABEL, &scope)
+                .with_reuse(ReuseDirective::Always)
+                .start(),
+        );
+        tokio::time::timeout(Duration::from_secs(20), hook.entered.notified()).await?;
+        let mut follower = tokio::spawn(
+            GenericImage::new("alpine", "3.22")
+                .with_wait_for(WaitFor::message_on_stdout("NEVER PRINTED"))
+                .with_cmd(COMMAND)
+                .with_label(SCOPE_LABEL, &scope)
+                .with_reuse(ReuseDirective::Always)
+                .with_startup_timeout(Duration::from_secs(3))
+                .start(),
+        );
+        // Poll the follower while its lock is held, consuming most of its budget.
+        let early = tokio::time::timeout(Duration::from_secs(2), &mut follower).await;
+        let owner = if cancel_creator {
+            creator.abort();
+            assert!(creator.await.unwrap_err().is_cancelled());
+            None
+        } else {
+            hook.release.notify_one();
+            Some(creator.await??)
+        };
+        let result = match early {
+            Ok(result) => Some(result),
+            Err(_) => match tokio::time::timeout(Duration::from_secs(2), &mut follower).await {
+                Ok(result) => Some(result),
+                Err(_) => {
+                    follower.abort();
+                    let _ = follower.await;
+                    None
+                }
+            },
+        };
+        if let Some(owner) = owner {
+            owner.rm().await?;
+        }
+        assert!(
+            matches!(
+                result,
+                Some(Ok(Err(TestcontainersError::WaitContainer(
+                    WaitContainerError::StartupTimeout
+                ))))
+            ),
+            "the lock wait must reduce the remaining startup budget (cancel={cancel_creator})"
+        );
     }
     Ok(())
 }

@@ -256,6 +256,10 @@ pub trait ImageExt<I: Image> {
     fn with_shm_size(self, bytes: u64) -> ContainerRequest<I>;
 
     /// Sets the startup timeout for the container. The default is 60 seconds.
+    ///
+    /// With reuse, one budget covers the initialization lock, lookup, setup,
+    /// readiness and hooks, after input snapshots and identity are prepared.
+    /// Cleanup after failure can take additional time.
     fn with_startup_timeout(self, timeout: Duration) -> ContainerRequest<I>;
 
     /// Sets the working directory. The default is defined by the underlying image, which in turn may default to `/`.

@@ -26,6 +26,7 @@ pub(crate) fn session_id() -> &'static ULID {
 const HASH_LABEL: &str = "org.testcontainers.reuse.hash";
 const SCHEMA_LABEL: &str = "org.testcontainers.reuse.version";
 const SCHEMA_VERSION: &str = "1";
+const PERSISTENT_SCOPE: &str = "persistent";
 const BOOKKEEPING_LABELS: [&str; 5] = [
     "org.testcontainers",
     "org.testcontainers.managed-by",
@@ -136,14 +137,11 @@ impl ReuseIdentity {
     }
 
     pub(crate) fn apply_labels(&self, labels: &mut HashMap<String, String>, session: Option<&str>) {
-        match session {
-            Some(id) => {
-                labels.insert("org.testcontainers.session-id".to_owned(), id.to_owned());
-            }
-            None => {
-                labels.remove("org.testcontainers.session-id");
-            }
-        }
+        // An explicit value overrides image labels inherited by Docker.
+        labels.insert(
+            "org.testcontainers.session-id".to_owned(),
+            session.unwrap_or(PERSISTENT_SCOPE).to_owned(),
+        );
         labels.insert(HASH_LABEL.to_owned(), self.fingerprint.clone());
         labels.insert(SCHEMA_LABEL.to_owned(), SCHEMA_VERSION.to_owned());
     }
@@ -169,7 +167,7 @@ impl ReuseIdentity {
                 && labels
                     .get("org.testcontainers.session-id")
                     .map(String::as_str)
-                    == session
+                    == Some(session.unwrap_or(PERSISTENT_SCOPE))
         });
         let expected_name = format!("/{}", normalize_name(name));
         if !matches || container.name.as_deref() != Some(expected_name.as_str()) {

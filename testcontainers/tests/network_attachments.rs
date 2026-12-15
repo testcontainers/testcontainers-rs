@@ -301,13 +301,18 @@ async fn named_reuse_rejects_network_configuration_changes_without_rewiring() ->
         })
     ));
     for network in [&a, &b] {
-        assert!(docker
-            .inspect_network(
-                network,
-                None::<bollard::query_parameters::InspectNetworkOptions>
-            )
-            .await
-            .is_err());
+        assert!(matches!(
+            docker
+                .inspect_network(
+                    network,
+                    None::<bollard::query_parameters::InspectNetworkOptions>
+                )
+                .await,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })
+        ));
     }
     Ok(())
 }
@@ -377,13 +382,18 @@ async fn unnamed_reuse_includes_networks_and_aliases_in_identity() -> anyhow::Re
     assert!(aliases.iter().any(|alias| alias == "extra"));
     assert!(!aliases.iter().any(|alias| alias == "changed"));
     for network in [&a, &b, &c] {
-        assert!(docker
-            .inspect_network(
-                network,
-                None::<bollard::query_parameters::InspectNetworkOptions>
-            )
-            .await
-            .is_err());
+        assert!(matches!(
+            docker
+                .inspect_network(
+                    network,
+                    None::<bollard::query_parameters::InspectNetworkOptions>
+                )
+                .await,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })
+        ));
     }
     Ok(())
 }

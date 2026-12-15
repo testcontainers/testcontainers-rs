@@ -4,7 +4,7 @@ use bollard::{
     models::{ContainerCreateBody, ContainerStateStatusEnum},
     query_parameters::{CreateContainerOptions, CreateContainerOptionsBuilder},
 };
-use tokio::sync::OwnedMutexGuard;
+use tokio::{sync::OwnedMutexGuard, time::Instant};
 
 use super::DEFAULT_STARTUP_TIMEOUT;
 #[cfg(feature = "host-port-exposure")]
@@ -28,6 +28,7 @@ pub(super) struct ReuseRequest {
     session: Option<String>,
     copies: Vec<CopySnapshot>,
     coordinator: ReuseCoordinator,
+    deadline: Instant,
     _lock: OwnedMutexGuard<()>,
 }
 
@@ -69,7 +70,8 @@ impl ReuseRequest {
         let name = identity.container_name(request.container_name().as_deref(), session.as_deref());
         let coordinator = ReuseCoordinator::new(client.config.docker_host());
         let timeout = request.startup_timeout().unwrap_or(DEFAULT_STARTUP_TIMEOUT);
-        let lock = tokio::time::timeout(timeout, coordinator.lock(&name))
+        let deadline = Instant::now() + timeout;
+        let lock = tokio::time::timeout_at(deadline, coordinator.lock(&name))
             .await
             .map_err(|_| WaitContainerError::StartupTimeout)??;
         identity.apply_labels(
@@ -85,12 +87,16 @@ impl ReuseRequest {
             session,
             copies,
             coordinator,
+            deadline,
             _lock: lock,
         }))
     }
 
     pub(super) async fn find(&self, client: &Client) -> Result<Option<ExistingContainer<'_>>> {
-        let Some(existing) = client.inspect_optional(&self.name).await? else {
+        let inspected = tokio::time::timeout_at(self.deadline, client.inspect_optional(&self.name))
+            .await
+            .map_err(|_| WaitContainerError::StartupTimeout)??;
+        let Some(existing) = inspected else {
             return Ok(None);
         };
         self.identity
@@ -120,7 +126,12 @@ impl ReuseRequest {
             id,
             state,
             coordinator: &self.coordinator,
+            deadline: self.deadline,
         }))
+    }
+
+    pub(super) fn deadline(&self) -> Instant {
+        self.deadline
     }
 
     pub(super) fn coordinator(&self) -> &ReuseCoordinator {
@@ -140,6 +151,7 @@ pub(super) struct ExistingContainer<'a> {
     id: String,
     state: ExistingState,
     coordinator: &'a ReuseCoordinator,
+    deadline: Instant,
 }
 
 enum ExistingState {
@@ -154,11 +166,10 @@ impl ExistingContainer<'_> {
         request: ContainerRequest<I>,
         #[cfg(feature = "host-port-exposure")] host_port_exposure: Option<HostPortExposure>,
     ) -> Result<ContainerAsync<I>> {
-        request.networks.verify_reuse(&client, &self.id).await?;
-        let networks = request.networks.resolve(&client).await?;
-        let timeout = request.startup_timeout().unwrap_or(DEFAULT_STARTUP_TIMEOUT);
         // A borrower does not own rollback: failure must preserve existing resources.
-        tokio::time::timeout(timeout, async {
+        tokio::time::timeout_at(self.deadline, async {
+            request.networks.verify_reuse(&client, &self.id).await?;
+            let networks = request.networks.resolve(&client).await?;
             match self.state {
                 ExistingState::Stopped => {
                     self.coordinator.begin_initialization(&self.id)?;
@@ -167,8 +178,11 @@ impl ExistingContainer<'_> {
                 ExistingState::Running => {}
             }
             let inspected = client.inspect(&self.id).await?;
+            // StartedAt can be recorded after the first log of this run. The
+            // previous FinishedAt remains available after restart and precedes
+            // immediate startup output; the zero value covers the initial run.
             let raw = RawContainer::new(self.id.clone(), client.clone())
-                .with_readiness_since(inspected.state.and_then(|state| state.started_at));
+                .with_readiness_since(inspected.state.and_then(|state| state.finished_at));
             if let ExistingState::Stopped = self.state {
                 let state = ContainerState::from_raw(&raw).await?;
                 for command in request.image().exec_before_ready(state)? {

@@ -77,9 +77,11 @@ export DOCKER_HOST=unix:///run/user/$UID/podman/podman.sock
 
 ## Container cleanup
 
-By default, non-reusable containers are removed when dropped. Newly created
-containers, including reusable ones, are removed when `start()` fails or times
-out. An existing reusable container is retained if its readiness check fails.
+By default, non-reusable containers are removed when dropped. When `start()` fails
+or times out, the library attempts to remove newly created containers, including
+reusable ones. Docker can reject cleanup; a reusable container left with incomplete
+initialization must be removed before retrying in the same process. An existing
+reusable container is retained if its readiness check fails.
 Set `TESTCONTAINERS_COMMAND=keep` before client initialization to
 disable automatic cleanup for debugging, including after a startup failure.
 An explicit `rm()` still removes the container and its anonymous volumes, even

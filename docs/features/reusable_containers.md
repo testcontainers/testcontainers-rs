@@ -92,7 +92,8 @@ successful handle before the first caller finishes preparation. This does not
 provide atomic startup across separate processes: concurrent processes can
 receive a name conflict or encounter a container that is still being prepared.
 
-A failed startup removes a newly created container unless cleanup is disabled.
+After a failed startup, removal of a newly created container is attempted unless
+cleanup is disabled. Docker can reject removal and leave the container behind.
 A failed readiness check while acquiring an existing reusable container does not
 remove that container. If initialization or a restart fails or is cancelled and
 the container remains, later acquisition in the same process fails with

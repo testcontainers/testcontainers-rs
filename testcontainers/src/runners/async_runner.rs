@@ -385,105 +385,122 @@ where
             }
         }
 
-        let network = container_req.networks.resolve(&client).await?;
+        #[cfg(feature = "reusable-containers")]
+        let reuse_deadline = reuse.as_ref().map(ReuseRequest::deadline);
+        #[cfg(not(feature = "reusable-containers"))]
+        let reuse_deadline: Option<tokio::time::Instant> = None;
 
-        // create the container with options
-        let create_result = client
-            .create_container(create_options.clone(), config.clone())
-            .await;
-        let container_id = match create_result {
-            Ok(id) => Ok(id),
-            Err(ClientError::CreateContainer(BollardError::DockerResponseServerError {
-                status_code: 404,
-                ..
-            })) => {
-                client
-                    .pull_image(
-                        &container_req.descriptor(),
-                        container_req.platform().clone(),
-                    )
-                    .await?;
-                client.create_container(create_options, config).await
-            }
-            res => res,
-        }?;
+        let create = async {
+            let network = container_req.networks.resolve(&client).await?;
 
-        // removes the container again if starting it fails or times out
-        let mut guard = CreatedContainerGuard::new(
-            container_id.clone(),
-            client.clone(),
-            network.clone(),
+            // create the container with options
+            let create_result = client
+                .create_container(create_options.clone(), config.clone())
+                .await;
+            let container_id = match create_result {
+                Ok(id) => Ok(id),
+                Err(ClientError::CreateContainer(BollardError::DockerResponseServerError {
+                    status_code: 404,
+                    ..
+                })) => {
+                    client
+                        .pull_image(
+                            &container_req.descriptor(),
+                            container_req.platform().clone(),
+                        )
+                        .await?;
+                    client.create_container(create_options, config).await
+                }
+                res => res,
+            }?;
+
+            // removes the container again if starting it fails or times out
+            let mut guard = CreatedContainerGuard::new(
+                container_id.clone(),
+                client.clone(),
+                network.clone(),
+                #[cfg(feature = "reusable-containers")]
+                reuse.as_ref().map(|reuse| reuse.coordinator().clone()),
+            );
             #[cfg(feature = "reusable-containers")]
-            reuse.as_ref().map(|reuse| reuse.coordinator().clone()),
-        );
-        #[cfg(feature = "reusable-containers")]
-        if let Some(reuse) = &reuse {
-            reuse.coordinator().begin_initialization(&container_id)?;
-        }
-        container_req
-            .networks
-            .connect_remaining(&client, &container_id, primary_network.as_deref())
-            .await?;
+            if let Some(reuse) = &reuse {
+                reuse.coordinator().begin_initialization(&container_id)?;
+            }
+            container_req
+                .networks
+                .connect_remaining(&client, &container_id, primary_network.as_deref())
+                .await?;
 
-        #[cfg(feature = "reusable-containers")]
-        if let Some(reuse) = &mut reuse {
-            reuse.upload_copies(&client, &container_id).await?;
-        } else {
+            #[cfg(feature = "reusable-containers")]
+            if let Some(reuse) = &mut reuse {
+                reuse.upload_copies(&client, &container_id).await?;
+            } else {
+                for source in container_req.copy_to_sources().collect::<Vec<_>>() {
+                    client.copy_to_container(&container_id, source).await?;
+                }
+            }
+            #[cfg(not(feature = "reusable-containers"))]
             for source in container_req.copy_to_sources().collect::<Vec<_>>() {
                 client.copy_to_container(&container_id, source).await?;
             }
-        }
-        #[cfg(not(feature = "reusable-containers"))]
-        for source in container_req.copy_to_sources().collect::<Vec<_>>() {
-            client.copy_to_container(&container_id, source).await?;
-        }
 
-        #[cfg(feature = "watchdog")]
-        if client.config.command() == env::Command::Remove {
-            crate::watchdog::register(&client, container_id.clone());
-        }
-
-        let startup_timeout = container_req
-            .startup_timeout()
-            .unwrap_or(DEFAULT_STARTUP_TIMEOUT);
-
-        #[cfg(feature = "reusable-containers")]
-        let cleanup_until_ready = reuse.is_some();
-        #[cfg(not(feature = "reusable-containers"))]
-        let cleanup_until_ready = false;
-
-        tokio::time::timeout(startup_timeout, async {
-            client.start_container(&container_id).await?;
-            // Normal handles own cleanup after start. Reusable handles skip cleanup,
-            // so keep the guard until their complete initial setup succeeds.
-            if !cleanup_until_ready {
-                guard.disarm();
+            #[cfg(feature = "watchdog")]
+            if client.config.command() == env::Command::Remove {
+                crate::watchdog::register(&client, container_id.clone());
             }
 
-            let container = ContainerAsync::new(
-                container_id,
-                client.clone(),
-                container_req,
-                network,
-                #[cfg(feature = "host-port-exposure")]
-                host_port_exposure,
-            )
-            .await?;
+            let startup_timeout = container_req
+                .startup_timeout()
+                .unwrap_or(DEFAULT_STARTUP_TIMEOUT);
 
-            let state = ContainerState::from_container(&container).await?;
-            for cmd in container.image().exec_after_start_async(state).await? {
-                container.exec(cmd).await?;
-            }
             #[cfg(feature = "reusable-containers")]
-            if let Some(reuse) = &reuse {
-                reuse.coordinator().clear_initialization(container.id())?;
-            }
-            guard.disarm();
+            let cleanup_until_ready = reuse.is_some();
+            #[cfg(not(feature = "reusable-containers"))]
+            let cleanup_until_ready = false;
 
-            Ok(container)
-        })
-        .await
-        .map_err(|_| WaitContainerError::StartupTimeout)?
+            let initialize = async {
+                client.start_container(&container_id).await?;
+                // Normal handles own cleanup after start. Reusable handles skip cleanup,
+                // so keep the guard until their complete initial setup succeeds.
+                if !cleanup_until_ready {
+                    guard.disarm();
+                }
+
+                let container = ContainerAsync::new(
+                    container_id,
+                    client.clone(),
+                    container_req,
+                    network,
+                    #[cfg(feature = "host-port-exposure")]
+                    host_port_exposure,
+                )
+                .await?;
+
+                let state = ContainerState::from_container(&container).await?;
+                for cmd in container.image().exec_after_start_async(state).await? {
+                    container.exec(cmd).await?;
+                }
+                #[cfg(feature = "reusable-containers")]
+                if let Some(reuse) = &reuse {
+                    reuse.coordinator().clear_initialization(container.id())?;
+                }
+                guard.disarm();
+
+                Ok(container)
+            };
+            match reuse_deadline {
+                Some(_) => initialize.await,
+                None => tokio::time::timeout(startup_timeout, initialize)
+                    .await
+                    .map_err(|_| WaitContainerError::StartupTimeout)?,
+            }
+        };
+        match reuse_deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, create)
+                .await
+                .map_err(|_| WaitContainerError::StartupTimeout)?,
+            None => create.await,
+        }
     }
 
     async fn pull_image(self) -> Result<ContainerRequest<I>> {
