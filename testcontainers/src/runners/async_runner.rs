@@ -750,6 +750,16 @@ mod tests {
             "org.testcontainers.session-id".to_string(),
             session_id().to_string(),
         )]);
+        #[cfg(feature = "reusable-containers")]
+        {
+            use crate::core::reuse::{HASH_LABEL, SCHEMA_LABEL, SCHEMA_VERSION};
+
+            let fingerprint = container_labels.get(HASH_LABEL).expect("reuse fingerprint");
+            assert_eq!(fingerprint.len(), 64);
+            assert!(fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            labels.insert(HASH_LABEL.to_owned(), fingerprint.clone());
+            labels.insert(SCHEMA_LABEL.to_owned(), SCHEMA_VERSION.to_owned());
+        }
 
         assert_eq!(labels, container_labels);
 
