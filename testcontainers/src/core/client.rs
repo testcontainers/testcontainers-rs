@@ -9,7 +9,7 @@ use std::{
 
 use bollard::{
     auth::DockerCredentials,
-    body_full,
+    body_full, body_try_stream,
     container::LogOutput,
     errors::Error as BollardError,
     exec::{CreateExecOptions, StartExecOptions, StartExecResults},
@@ -30,11 +30,13 @@ use bollard::{
 use ferroid::{base32::Base32Ext, id::ULID};
 use futures::{StreamExt, TryStreamExt};
 use tar::{Archive as TarArchive, EntryType};
+#[cfg(feature = "reusable-containers")]
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf, Take},
     sync::{Mutex, OnceCell},
 };
-use tokio_util::io::{StreamReader, SyncIoBridge};
+use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
 use url::Url;
 
 use crate::core::{
@@ -148,14 +150,6 @@ pub enum ClientError {
     CopyFromContainerError(CopyFromContainerError),
 }
 
-/// Information about a container returned from lookup operations.
-#[cfg(feature = "reusable-containers")]
-#[derive(Debug, Clone)]
-pub(crate) struct ContainerInfo {
-    pub id: String,
-    pub is_running: bool,
-}
-
 /// The internal client.
 pub(crate) struct Client {
     pub(crate) config: env::Config,
@@ -194,6 +188,38 @@ impl Client {
 
     pub(crate) fn logs(&self, id: &str, follow: bool) -> LogStream {
         self.logs_stream(id, None, follow)
+    }
+
+    /// Follow stdout/stderr records at or after a Docker RFC 3339 timestamp.
+    #[cfg(feature = "reusable-containers")]
+    pub(crate) fn logs_since(&self, id: &str, source: LogSource, since: &str) -> RawLogStream {
+        let cutoff = OffsetDateTime::parse(since, &Rfc3339)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+        let cutoff = match cutoff {
+            Ok(cutoff) => cutoff,
+            Err(error) => return futures::stream::once(async { Err(error) }).boxed(),
+        };
+        let options = LogsOptionsBuilder::new()
+            .follow(true)
+            .stdout(source.includes_stdout())
+            .stderr(source.includes_stderr())
+            .timestamps(true)
+            .since(i32::try_from(cutoff.unix_timestamp()).unwrap_or(0))
+            .tail("all")
+            .build();
+        LogStream::from(self.bollard.logs(id, Some(options)))
+            .into_both_std()
+            .try_filter_map(move |bytes| async move {
+                let prefix = bytes.iter().position(|byte| *byte == b' ').ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing Docker log timestamp")
+                })?;
+                let text = std::str::from_utf8(&bytes[..prefix])
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let timestamp = OffsetDateTime::parse(text, &Rfc3339)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                Ok((timestamp >= cutoff).then(|| bytes.slice(prefix + 1..)))
+            })
+            .boxed()
     }
 
     pub(crate) async fn ports(&self, id: &str) -> Result<Ports, ClientError> {
@@ -457,18 +483,30 @@ impl Client {
     ) -> Result<(), ClientError> {
         let container_id: String = container_id.into();
 
+        let archive = copy_to_container
+            .tar()
+            .await
+            .map_err(ClientError::CopyToContainerError)?;
+        self.upload_archive(&container_id, io::Cursor::new(archive))
+            .await
+    }
+
+    /// Extract a tar payload into a container, independently of how it was built.
+    pub(crate) async fn upload_archive(
+        &self,
+        id: &str,
+        archive: impl AsyncRead + Send + 'static,
+    ) -> Result<(), ClientError> {
         let options = UploadToContainerOptionsBuilder::new()
             .path("/")
             .no_overwrite_dir_non_dir("false")
             .build();
-
-        let tar = copy_to_container
-            .tar()
-            .await
-            .map_err(ClientError::CopyToContainerError)?;
-
         self.bollard
-            .upload_to_container(&container_id, Some(options), body_full(tar))
+            .upload_to_container(
+                id,
+                Some(options),
+                body_try_stream(ReaderStream::new(archive)),
+            )
             .await
             .map_err(ClientError::UploadToContainerError)
     }
@@ -922,64 +960,20 @@ impl Client {
         Some(bollard_credentials)
     }
 
-    /// Get information about the first container whose `name`, `network`,
-    /// and `labels` match the supplied values, regardless of status.
+    /// Inspect a name or ID, returning `None` when Docker reports it does not exist.
     #[cfg(feature = "reusable-containers")]
-    pub(crate) async fn get_container(
+    pub(crate) async fn inspect_optional(
         &self,
-        name: Option<&str>,
-        network: Option<&str>,
-        labels: &HashMap<String, String>,
-    ) -> Result<Option<ContainerInfo>, ClientError> {
-        let filters = [
-            name.map(|value| ("name".to_string(), vec![value.to_string()])),
-            network.map(|value| ("network".to_string(), vec![value.to_string()])),
-            Some((
-                "label".to_string(),
-                labels
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}"))
-                    .collect(),
-            )),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<HashMap<_, _>>();
-
-        let options = ListContainersOptionsBuilder::new()
-            .all(true)
-            .size(false)
-            .filters(&filters)
-            .build();
-
-        let containers = self
-            .bollard
-            .list_containers(Some(options))
-            .await
-            .map_err(ClientError::ListContainers)?;
-
-        if containers.len() > 1 {
-            log::warn!(
-                "Found {} containers matching filters: {:?}",
-                containers.len(),
-                filters
-            );
+        name: &str,
+    ) -> Result<Option<ContainerInspectResponse>, ClientError> {
+        match self.inspect(name).await {
+            Ok(container) => Ok(Some(container)),
+            Err(ClientError::InspectContainer(BollardError::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })) => Ok(None),
+            Err(error) => Err(error),
         }
-
-        let Some(id) = containers
-            .into_iter()
-            // Use `max_by_key()` instead of `next()` to ensure we're
-            // returning the id of most recently created container.
-            .max_by_key(|container| container.created.unwrap_or(i64::MIN))
-            .and_then(|container| container.id)
-        else {
-            return Ok(None);
-        };
-
-        // Docker's list snapshot can still say "running" after stop has completed.
-        // Inspect the selected container so reuse does not skip its restart.
-        let is_running = self.container_is_running(&id).await?;
-        Ok(Some(ContainerInfo { id, is_running }))
     }
 }
 
@@ -1090,27 +1084,21 @@ mod tests {
 
     #[cfg(feature = "reusable-containers")]
     #[tokio::test]
-    async fn test_get_container_inspects_current_state() -> anyhow::Result<()> {
+    async fn inspect_optional_returns_current_state() -> anyhow::Result<()> {
         use tokio::{
             io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
             net::TcpListener,
         };
 
         // Docker's container list can lag behind inspect after a state change.
-        for (listed_state, running) in [("running", false), ("exited", true)] {
+        for running in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let address = listener.local_addr()?;
             let server = tokio::spawn(async move {
-                let responses = [
-                    (
-                        "/containers/json",
-                        format!(r#"[{{"Id":"reusable","State":"{listed_state}"}}]"#),
-                    ),
-                    (
-                        "/containers/reusable/json",
-                        format!(r#"{{"State":{{"Running":{running}}}}}"#),
-                    ),
-                ];
+                let responses = [(
+                    "/containers/reusable/json",
+                    format!(r#"{{"Id":"reusable","State":{{"Running":{running}}}}}"#),
+                )];
                 for (path, body) in responses {
                     let (stream, _) = listener.accept().await?;
                     let mut stream = BufReader::new(stream);
@@ -1150,11 +1138,11 @@ mod tests {
             };
 
             let container = client
-                .get_container(Some("reusable"), None, &HashMap::new())
+                .inspect_optional("reusable")
                 .await?
                 .expect("container is found");
-            assert_eq!(container.id, "reusable");
-            assert_eq!(container.is_running, running);
+            assert_eq!(container.id.as_deref(), Some("reusable"));
+            assert_eq!(container.state.and_then(|s| s.running), Some(running));
             tokio::time::timeout(std::time::Duration::from_secs(5), server).await???;
         }
         Ok(())

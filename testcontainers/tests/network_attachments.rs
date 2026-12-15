@@ -211,11 +211,133 @@ async fn failed_start_cleans_all_created_networks() -> anyhow::Result<()> {
 
 #[cfg(feature = "reusable-containers")]
 #[tokio::test]
-async fn reuse_checks_every_network_and_required_alias_without_rewiring() -> anyhow::Result<()> {
-    use testcontainers::ReuseDirective;
+async fn named_reuse_rejects_network_configuration_changes_without_rewiring() -> anyhow::Result<()>
+{
+    use testcontainers::{core::ReuseError, ReuseDirective};
     let a = network_name("reuse-a");
     let b = network_name("reuse-b");
+    let missing_network = network_name("reuse-nonexistent");
     let label = network_name("reuse-label");
+    let name = network_name("reuse-container");
+    let original = sleeper()
+        .with_network((&a, ["db"]))
+        .add_network((&b, ["metrics", "extra"]))
+        .with_container_name(&name)
+        .with_label("network-reuse-test", &label)
+        .with_reuse(ReuseDirective::CurrentSession)
+        .start()
+        .await?;
+    let reused = sleeper()
+        .with_network((&a, ["db"]))
+        .add_network((&b, ["extra", "metrics"]))
+        .with_container_name(&name)
+        .with_label("network-reuse-test", &label)
+        .with_reuse(ReuseDirective::CurrentSession)
+        .start()
+        .await?;
+    let same_id = original.id() == reused.id();
+    let failed = sleeper()
+        .with_network((&a, ["db"]))
+        .add_network((&b, ["missing"]))
+        .with_container_name(&name)
+        .with_label("network-reuse-test", &label)
+        .with_reuse(ReuseDirective::CurrentSession)
+        .start()
+        .await;
+    let failed_network = sleeper()
+        .with_network((&a, ["db"]))
+        .add_network(&missing_network)
+        .with_container_name(&name)
+        .with_label("network-reuse-test", &label)
+        .with_reuse(ReuseDirective::CurrentSession)
+        .start()
+        .await;
+    let alias_rejected = matches!(
+        &failed,
+        Err(TestcontainersError::Reuse(ReuseError::Conflict { name: occupied })) if occupied == &name
+    );
+    let network_rejected = matches!(
+        &failed_network,
+        Err(TestcontainersError::Reuse(ReuseError::Conflict { name: occupied })) if occupied == &name
+    );
+    let docker = docker_client_instance().await?;
+    let inspected = docker.inspect_container(original.id(), None).await?;
+    let unused_network = docker
+        .inspect_network(
+            &missing_network,
+            None::<bollard::query_parameters::InspectNetworkOptions>,
+        )
+        .await;
+    let mut containers = vec![original, reused];
+    if let Ok(container) = failed {
+        containers.push(container);
+    }
+    if let Ok(container) = failed_network {
+        containers.push(container);
+    }
+    remove_reused_containers(containers).await?;
+
+    assert!(same_id, "alias order must not change container identity");
+    assert!(alias_rejected);
+    assert!(network_rejected);
+    assert_eq!(inspected.state.and_then(|state| state.running), Some(true));
+    let endpoints = inspected.network_settings.unwrap().networks.unwrap();
+    assert_eq!(endpoints.len(), 2);
+    assert!(endpoints[&a]
+        .aliases
+        .as_ref()
+        .unwrap()
+        .iter()
+        .any(|alias| alias == "db"));
+    let aliases = endpoints[&b].aliases.as_ref().unwrap();
+    assert!(aliases.iter().any(|alias| alias == "metrics"));
+    assert!(aliases.iter().any(|alias| alias == "extra"));
+    assert!(!aliases.iter().any(|alias| alias == "missing"));
+    assert!(matches!(
+        unused_network,
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404,
+            ..
+        })
+    ));
+    for network in [&a, &b] {
+        assert!(matches!(
+            docker
+                .inspect_network(
+                    network,
+                    None::<bollard::query_parameters::InspectNetworkOptions>
+                )
+                .await,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "reusable-containers")]
+async fn remove_reused_containers(
+    containers: Vec<ContainerAsync<GenericImage>>,
+) -> anyhow::Result<()> {
+    let mut removed = std::collections::HashSet::new();
+    for container in containers {
+        if removed.insert(container.id().to_owned()) {
+            container.rm().await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "reusable-containers")]
+#[tokio::test]
+async fn unnamed_reuse_includes_networks_and_aliases_in_identity() -> anyhow::Result<()> {
+    use testcontainers::ReuseDirective;
+    let a = network_name("identity-a");
+    let b = network_name("identity-b");
+    let c = network_name("identity-c");
+    let label = network_name("identity-label");
     let original = sleeper()
         .with_network((&a, ["db"]))
         .add_network((&b, ["metrics", "extra"]))
@@ -223,38 +345,56 @@ async fn reuse_checks_every_network_and_required_alias_without_rewiring() -> any
         .with_reuse(ReuseDirective::CurrentSession)
         .start()
         .await?;
-    let reused = sleeper()
+    let changed_aliases = sleeper()
         .with_network((&a, ["db"]))
-        .add_network((&b, ["metrics"]))
+        .add_network((&b, ["metrics", "changed"]))
         .with_label("network-reuse-test", &label)
         .with_reuse(ReuseDirective::CurrentSession)
         .start()
         .await?;
-    assert_eq!(original.id(), reused.id());
-    let failed = sleeper()
+    let changed_network = sleeper()
         .with_network((&a, ["db"]))
-        .add_network((&b, ["missing"]))
+        .add_network((&c, ["metrics", "extra"]))
         .with_label("network-reuse-test", &label)
         .with_reuse(ReuseDirective::CurrentSession)
         .start()
-        .await;
-    let failed_network = sleeper()
-        .with_network((&a, ["db"]))
-        .add_network("nonexistent-reuse-network")
-        .with_label("network-reuse-test", &label)
-        .with_reuse(ReuseDirective::CurrentSession)
-        .start()
-        .await;
-    original.rm().await?;
-    drop(reused);
-    assert!(matches!(
-        failed,
-        Err(TestcontainersError::Client(ClientError::NetworkReuse(_)))
-    ));
-    assert!(matches!(
-        failed_network,
-        Err(TestcontainersError::Client(ClientError::NetworkReuse(_)))
-    ));
+        .await?;
+    let ids: std::collections::HashSet<_> = [&original, &changed_aliases, &changed_network]
+        .into_iter()
+        .map(|container| container.id().to_owned())
+        .collect();
+    let docker = docker_client_instance().await?;
+    let inspected = docker.inspect_container(original.id(), None).await?;
+    remove_reused_containers(vec![original, changed_aliases, changed_network]).await?;
+
+    assert_eq!(ids.len(), 3, "changed attachments need separate containers");
+    let endpoints = inspected.network_settings.unwrap().networks.unwrap();
+    assert_eq!(endpoints.len(), 2);
+    assert!(endpoints[&a]
+        .aliases
+        .as_ref()
+        .unwrap()
+        .iter()
+        .any(|alias| alias == "db"));
+    assert!(!endpoints.contains_key(&c));
+    let aliases = endpoints[&b].aliases.as_ref().unwrap();
+    assert!(aliases.iter().any(|alias| alias == "metrics"));
+    assert!(aliases.iter().any(|alias| alias == "extra"));
+    assert!(!aliases.iter().any(|alias| alias == "changed"));
+    for network in [&a, &b, &c] {
+        assert!(matches!(
+            docker
+                .inspect_network(
+                    network,
+                    None::<bollard::query_parameters::InspectNetworkOptions>
+                )
+                .await,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })
+        ));
+    }
     Ok(())
 }
 

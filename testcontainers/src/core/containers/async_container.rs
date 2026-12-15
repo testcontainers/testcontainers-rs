@@ -521,7 +521,7 @@ mod tests {
     #[cfg(feature = "reusable-containers")]
     #[tokio::test]
     async fn async_containers_are_reused() -> anyhow::Result<()> {
-        use crate::ImageExt;
+        use crate::{core::reuse::session_id, ImageExt};
 
         let labels = [
             ("foo", "bar"),
@@ -553,10 +553,7 @@ mod tests {
                 .map(|(key, value)| format!("{key}={value}"))
                 .chain([
                     "org.testcontainers.managed-by=testcontainers".to_string(),
-                    format!(
-                        "org.testcontainers.session-id={}",
-                        crate::runners::async_runner::session_id()
-                    ),
+                    format!("org.testcontainers.session-id={}", session_id()),
                 ])
                 .collect(),
         )]);

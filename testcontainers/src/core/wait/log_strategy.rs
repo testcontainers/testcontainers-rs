@@ -58,6 +58,18 @@ impl WaitStrategy for LogWaitStrategy {
         client: &Client,
         container: &RawContainer,
     ) -> crate::core::error::Result<()> {
+        #[cfg(feature = "reusable-containers")]
+        if let Some(since) = container.readiness_since() {
+            return WaitingStreamWrapper::new(client.logs_since(
+                container.id(),
+                self.source,
+                since,
+            ))
+            .wait_for_message(self.message, self.times)
+            .await
+            .map_err(WaitContainerError::from)
+            .map_err(Into::into);
+        }
         let log_stream = match self.source {
             LogSource::StdOut => client.stdout_logs(container.id(), true),
             LogSource::StdErr => client.stderr_logs(container.id(), true),

@@ -26,11 +26,29 @@ use crate::{
 pub struct RawContainer {
     id: String,
     docker_client: Arc<Client>,
+    #[cfg(feature = "reusable-containers")]
+    readiness_since: Option<String>,
 }
 
 impl RawContainer {
     pub(crate) fn new(id: String, docker_client: Arc<Client>) -> Self {
-        Self { id, docker_client }
+        Self {
+            id,
+            docker_client,
+            #[cfg(feature = "reusable-containers")]
+            readiness_since: None,
+        }
+    }
+
+    #[cfg(feature = "reusable-containers")]
+    pub(crate) fn with_readiness_since(mut self, since: Option<String>) -> Self {
+        self.readiness_since = since;
+        self
+    }
+
+    #[cfg(feature = "reusable-containers")]
+    pub(crate) fn readiness_since(&self) -> Option<&str> {
+        self.readiness_since.as_deref()
     }
 
     pub(crate) fn docker_client(&self) -> &Arc<Client> {

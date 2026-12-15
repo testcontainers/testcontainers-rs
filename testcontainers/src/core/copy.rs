@@ -8,6 +8,11 @@ use async_trait::async_trait;
 use tar::EntryType;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+#[cfg(feature = "reusable-containers")]
+mod snapshot;
+#[cfg(feature = "reusable-containers")]
+pub(crate) use snapshot::CopySnapshot;
+
 #[derive(Debug, Clone)]
 pub struct CopyToContainerCollection(Vec<CopyToContainer>);
 
@@ -319,8 +324,8 @@ where
     }
 }
 
-fn append_tar_file(
-    ar: &mut tar::Builder<Vec<u8>>,
+fn append_tar_file<W: io::Write>(
+    ar: &mut tar::Builder<W>,
     source_file_path: &Path,
     target: &CopyTargetOptions,
 ) -> Result<(), CopyToContainerError> {
@@ -357,8 +362,8 @@ fn append_tar_file(
         .map_err(CopyToContainerError::IoError)
 }
 
-fn append_tar_bytes(
-    ar: &mut tar::Builder<Vec<u8>>,
+fn append_tar_bytes<W: io::Write>(
+    ar: &mut tar::Builder<W>,
     data: &[u8],
     target: &CopyTargetOptions,
 ) -> Result<(), CopyToContainerError> {

@@ -77,9 +77,15 @@ export DOCKER_HOST=unix:///run/user/$UID/podman/podman.sock
 
 ## Container cleanup
 
-By default, non-reusable containers are removed when dropped or when `start()`
-fails or times out. A reusable container may remain after a readiness failure
-or timeout. Set `TESTCONTAINERS_COMMAND=keep` before client initialization to
+By default, non-reusable containers are removed when dropped. When `start()` fails
+or times out after Docker returns the container ID, the library attempts to remove
+the new container, including reusable ones. If a timeout or cancellation happens
+before the ID is returned, removal cannot be attempted and Docker may still create
+the container. See the [reusable container guide](reusable_containers.md).
+Docker can also reject cleanup; a reusable container left with incomplete
+initialization must be removed before retrying in the same process. An existing
+reusable container is retained if its readiness check fails.
+Set `TESTCONTAINERS_COMMAND=keep` before client initialization to
 disable automatic cleanup for debugging, including after a startup failure.
 An explicit `rm()` still removes the container and its anonymous volumes, even
 with `keep` or reuse enabled.
@@ -94,6 +100,9 @@ Windows console close starts force removal immediately because the OS limits
 handler time. `keep` disables watchdog registration.
 
 Containers carry `org.testcontainers=true` and
-`org.testcontainers.managed-by=testcontainers` labels for tooling. The new
-standard label is not required when finding reusable containers from older
-releases.
+`org.testcontainers.managed-by=testcontainers` labels for tooling. Reusable
+containers additionally carry a versioned configuration fingerprint. Existing
+containers are accepted only when their fingerprint and reuse scope match;
+older containers are not adopted automatically by name or labels. See
+[reusable containers](reusable_containers.md) for matching, concurrency and
+migration details.

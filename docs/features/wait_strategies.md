@@ -25,3 +25,11 @@ you can use the `with_wait_for` method to specify the wait strategy.
 Ordinarily Testcontainers will wait for up to 60 seconds for containers to start.
 If the default 60s timeout is not sufficient, it can be updated with the
 [`ImageExt::with_startup_timeout(duration)`](https://docs.rs/testcontainers/latest/testcontainers/core/trait.ImageExt.html#method.with_startup_timeout) method.
+
+
+For reusable requests, input snapshots and configuration identity are prepared
+before the timeout begins. One timeout budget then covers waiting for another caller's initialization,
+lookup, network setup, creation or restart, copying, readiness and startup hooks.
+Image pulls during creation use this same budget. Cleanup after an error can take
+additional time. For requests without reuse, the timeout covers container start,
+readiness and startup hooks after creation and copying.

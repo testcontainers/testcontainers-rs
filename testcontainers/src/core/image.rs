@@ -8,6 +8,7 @@ use url::Host;
 
 use crate::{
     core::{
+        containers::async_container::raw::RawContainer,
         copy::CopyToContainer,
         error::Result,
         mounts::Mount,
@@ -106,6 +107,11 @@ where
     ///
     /// This method is useful when certain re-configuration is required after the start
     /// of container for the container to be considered ready for use in tests.
+    ///
+    /// With reuse enabled, startup hooks run on initial creation and when a
+    /// stopped container is restarted. Acquiring an already running container
+    /// does not repeat them. Hook behavior is not part of the reuse fingerprint;
+    /// version custom initialization with a user label when needed.
     #[allow(unused_variables)]
     fn exec_after_start(&self, cs: ContainerState) -> Result<Vec<ExecCommand>> {
         Ok(Default::default())
@@ -117,6 +123,7 @@ where
     /// synchronous hook, so existing implementations keep their behavior. Override
     /// this variant when preparing commands requires asynchronous work, such as
     /// resolving [`ContainerState::endpoint`]. Override only one of the two hooks.
+    /// The same reuse behavior as [`Self::exec_after_start`] applies.
     fn exec_after_start_async(
         &self,
         cs: ContainerState,
@@ -129,6 +136,9 @@ where
     ///
     /// Use this when you, e.g., need to configure something based on the container's ports and host
     /// (for example an application that needs to know its own address).
+    /// With reuse enabled, this runs for initial creation and restarts, but not
+    /// when acquiring an already running container. Hook behavior is not part of
+    /// the reuse fingerprint; use a user label to version custom initialization.
     #[allow(unused_variables)]
     fn exec_before_ready(&self, cs: ContainerState) -> Result<Vec<ExecCommand>> {
         Ok(Default::default())
@@ -147,6 +157,10 @@ impl ContainerState {
     where
         I: Image,
     {
+        Self::from_raw(container).await
+    }
+
+    pub(crate) async fn from_raw(container: &RawContainer) -> Result<Self> {
         Ok(Self {
             id: container.id().into(),
             host: container.get_host().await?,
