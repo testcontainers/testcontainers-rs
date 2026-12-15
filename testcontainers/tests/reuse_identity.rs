@@ -306,9 +306,15 @@ async fn borrower_readiness_timeout_does_not_remove_existing_container() -> anyh
         .await?
         .state
         .and_then(|state| state.running);
-    owner.rm().await?;
+    let next = image(&scope).start().await?;
+    let still_reusable = next.id() == owner.id();
+    remove_all(vec![owner, next]).await?;
     assert!(timed_out, "reuse must evaluate the request's readiness");
     assert_eq!(running, Some(true));
+    assert!(
+        still_reusable,
+        "a borrower's timeout must not taint initialization"
+    );
     Ok(())
 }
 
@@ -343,6 +349,7 @@ async fn copied_contents_are_uploaded_and_part_of_reuse_identity() -> anyhow::Re
 struct RestartHooks {
     before_ready: AtomicUsize,
     after_start: AtomicUsize,
+    fail_after_start: AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -385,8 +392,54 @@ impl Image for RestartImage {
 
     fn exec_after_start(&self, _state: ContainerState) -> ContainerResult<Vec<ExecCommand>> {
         self.0.after_start.fetch_add(1, Ordering::SeqCst);
+        if self.0.fail_after_start.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("initialization failed").into());
+        }
         Ok(Vec::new())
     }
+}
+
+#[tokio::test]
+async fn failed_restart_is_not_adopted_as_successfully_initialized() -> anyhow::Result<()> {
+    let scope = scope();
+    let hooks = Arc::new(RestartHooks::default());
+    let request = || {
+        RestartImage(hooks.clone())
+            .with_label(SCOPE_LABEL, &scope)
+            .with_reuse(ReuseDirective::Always)
+            .with_startup_timeout(Duration::from_secs(20))
+    };
+    let owner = request().start().await?;
+    owner.stop().await?;
+    hooks.fail_after_start.store(true, Ordering::SeqCst);
+    let failed = request().start().await;
+    hooks.fail_after_start.store(false, Ordering::SeqCst);
+    let next = request().start().await;
+    let rejected = matches!(
+        next,
+        Err(TestcontainersError::Reuse(
+            testcontainers::core::ReuseError::IncompleteStartup { .. }
+        ))
+    );
+    let docker = testcontainers::core::client::docker_client_instance().await?;
+    let running = docker
+        .inspect_container(owner.id(), None)
+        .await?
+        .state
+        .and_then(|state| state.running);
+    owner.rm().await?;
+    assert!(matches!(failed, Err(TestcontainersError::Io(_))));
+    assert!(
+        rejected,
+        "unfinished hooks must not be skipped on the next acquisition"
+    );
+    assert_eq!(
+        running,
+        Some(true),
+        "failure must preserve the existing container"
+    );
+    assert_eq!(hooks.after_start.load(Ordering::SeqCst), 2);
+    Ok(())
 }
 
 #[tokio::test]

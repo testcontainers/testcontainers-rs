@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
@@ -33,6 +33,9 @@ pub enum ReuseError {
     /// The existing container cannot be acquired in its current Docker state.
     #[error("cannot reuse container {id} in state {state}")]
     InvalidState { id: String, state: String },
+    /// An earlier initialization in this process did not finish successfully.
+    #[error("initialization of reusable container {id} did not finish; remove it before retrying")]
+    IncompleteStartup { id: String },
     /// A previous panic poisoned the initialization coordinator.
     #[error("failed to access the reusable container coordinator")]
     CoordinatorPoisoned,
@@ -55,6 +58,10 @@ impl ReuseIdentity {
         copy_digests: &[String],
     ) -> Result<Self, serde_json::Error> {
         let mut config = config.clone();
+        let mut options = options.cloned();
+        if let Some(name) = options.as_mut().and_then(|options| options.name.as_mut()) {
+            *name = normalize_name(name).to_owned();
+        }
         if let Some(labels) = config.labels.as_mut() {
             labels.retain(|name, _| !BOOKKEEPING_LABELS.contains(&name.as_str()));
         }
@@ -120,7 +127,7 @@ impl ReuseIdentity {
     }
 
     pub(crate) fn container_name(&self, explicit: Option<&str>, session: Option<&str>) -> String {
-        if let Some(name) = explicit {
+        if let Some(name) = explicit.map(normalize_name).filter(|name| !name.is_empty()) {
             return name.to_owned();
         }
         let (scope, digest) = match session {
@@ -140,6 +147,10 @@ impl ReuseIdentity {
     }
 }
 
+fn normalize_name(name: &str) -> &str {
+    name.strip_prefix('/').unwrap_or(name)
+}
+
 /// Sort maps recursively while retaining order-sensitive Docker arrays.
 fn canonicalize(value: Value) -> Value {
     match value {
@@ -157,7 +168,12 @@ fn canonicalize(value: Value) -> Value {
     }
 }
 
-type Coordinator = HashMap<(String, String), Weak<AsyncMutex<()>>>;
+#[derive(Default)]
+struct Coordinator {
+    locks: HashMap<(String, String), Weak<AsyncMutex<()>>>,
+    incomplete: HashSet<(String, String)>,
+}
+
 static COORDINATOR: OnceLock<Mutex<Coordinator>> = OnceLock::new();
 
 /// Serializes initialization of one physical name, not unrelated containers.
@@ -165,20 +181,60 @@ static COORDINATOR: OnceLock<Mutex<Coordinator>> = OnceLock::new();
 pub(crate) async fn lock(target: &str, name: &str) -> Result<OwnedMutexGuard<()>, ReuseError> {
     let mutex = {
         let mut registry = COORDINATOR
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(|| Mutex::new(Coordinator::default()))
             .lock()
             .map_err(|_| ReuseError::CoordinatorPoisoned)?;
-        registry.retain(|_, lock| lock.strong_count() > 0);
-        let key = (target.to_owned(), name.to_owned());
-        if let Some(mutex) = registry.get(&key).and_then(Weak::upgrade) {
+        registry.locks.retain(|_, lock| lock.strong_count() > 0);
+        let key = (target.to_owned(), normalize_name(name).to_owned());
+        if let Some(mutex) = registry.locks.get(&key).and_then(Weak::upgrade) {
             mutex
         } else {
             let mutex = Arc::new(AsyncMutex::new(()));
-            registry.insert(key, Arc::downgrade(&mutex));
+            registry.locks.insert(key, Arc::downgrade(&mutex));
             mutex
         }
     };
     Ok(mutex.lock_owned().await)
+}
+
+/// Records ownership of initialization until all startup hooks have succeeded.
+pub(crate) fn mark_initializing(target: &str, id: &str) -> Result<(), ReuseError> {
+    COORDINATOR
+        .get_or_init(|| Mutex::new(Coordinator::default()))
+        .lock()
+        .map_err(|_| ReuseError::CoordinatorPoisoned)?
+        .incomplete
+        .insert((target.to_owned(), id.to_owned()));
+    Ok(())
+}
+
+/// Clears a completed initialization, or one whose container was removed.
+pub(crate) fn complete_startup(target: &str, id: &str) -> Result<(), ReuseError> {
+    let Some(coordinator) = COORDINATOR.get() else {
+        return Ok(());
+    };
+    coordinator
+        .lock()
+        .map_err(|_| ReuseError::CoordinatorPoisoned)?
+        .incomplete
+        .remove(&(target.to_owned(), id.to_owned()));
+    Ok(())
+}
+
+/// Rejects a resource whose initialization failed earlier in this process.
+pub(crate) fn ensure_initialized(target: &str, id: &str) -> Result<(), ReuseError> {
+    let Some(coordinator) = COORDINATOR.get() else {
+        return Ok(());
+    };
+    if coordinator
+        .lock()
+        .map_err(|_| ReuseError::CoordinatorPoisoned)?
+        .incomplete
+        .contains(&(target.to_owned(), id.to_owned()))
+    {
+        return Err(ReuseError::IncompleteStartup { id: id.to_owned() });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -391,16 +447,52 @@ mod tests {
             identity.container_name(Some("explicit"), Some("session")),
             "explicit"
         );
+        assert_eq!(identity.container_name(Some("/explicit"), None), "explicit");
+        assert_eq!(
+            identity.container_name(Some(""), None),
+            identity.container_name(None, None)
+        );
+    }
+
+    #[test]
+    fn optional_name_slash_does_not_change_identity() {
+        let plain = CreateContainerOptionsBuilder::new().name("same").build();
+        let prefixed = CreateContainerOptionsBuilder::new().name("/same").build();
+        assert_eq!(
+            ReuseIdentity::new(&config(), Some(&plain), &[], &[])
+                .unwrap()
+                .fingerprint(),
+            ReuseIdentity::new(&config(), Some(&prefixed), &[], &[])
+                .unwrap()
+                .fingerprint()
+        );
+    }
+
+    #[test]
+    fn incomplete_initialization_is_scoped_and_cleared_after_completion() {
+        let target = "startup-marker-test";
+        let id = "incomplete-container";
+        ensure_initialized(target, id).unwrap();
+        mark_initializing(target, id).unwrap();
+        assert!(matches!(
+            ensure_initialized(target, id),
+            Err(ReuseError::IncompleteStartup { id: actual }) if actual == id
+        ));
+        ensure_initialized("different-target", id).unwrap();
+        ensure_initialized(target, "different-container").unwrap();
+        complete_startup(target, id).unwrap();
+        ensure_initialized(target, id).unwrap();
+        complete_startup(target, id).unwrap();
     }
 
     #[tokio::test]
-    async fn coordinator_serializes_one_name_without_blocking_others() {
+    async fn coordinator_serializes_equivalent_names_without_blocking_others() {
         let first = lock("coordinator-test", "first").await.unwrap();
         let (started, ready) = tokio::sync::oneshot::channel();
         let (completed, mut finished) = tokio::sync::oneshot::channel();
         let waiting = tokio::spawn(async move {
             started.send(()).unwrap();
-            let _guard = lock("coordinator-test", "first").await.unwrap();
+            let _guard = lock("coordinator-test", "/first").await.unwrap();
             completed.send(()).unwrap();
         });
         ready.await.unwrap();

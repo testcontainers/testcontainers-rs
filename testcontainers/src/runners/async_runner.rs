@@ -72,7 +72,18 @@ impl Drop for CreatedContainerGuard {
                 env::Command::Remove => match client.rm(&id).await {
                     // a container that is still there stays registered, so that the watchdog
                     // can still remove it on a termination signal
-                    Ok(()) => {
+                    Ok(())
+                    | Err(ClientError::RemoveContainer(
+                        bollard::errors::Error::DockerResponseServerError {
+                            status_code: 404, ..
+                        },
+                    )) => {
+                        #[cfg(feature = "reusable-containers")]
+                        if let Err(error) =
+                            crate::core::reuse::complete_startup(&client.config.docker_host(), &id)
+                        {
+                            log::error!("Failed to clear initialization state for {id}: {error}");
+                        }
                         #[cfg(feature = "watchdog")]
                         crate::watchdog::unregister(&id);
                     }
@@ -370,14 +381,14 @@ where
         }
 
         #[cfg(feature = "reusable-containers")]
-        let mut prepared_copies = Vec::new();
+        let mut copy_snapshots = Vec::new();
         #[cfg(feature = "reusable-containers")]
         let _reuse_lock = if container_req.reuse() != crate::ReuseDirective::Never {
             use bollard::models::ContainerStateStatusEnum;
 
             use crate::core::{
                 containers::async_container::raw::RawContainer,
-                copy::PreparedCopy,
+                copy::CopySnapshot,
                 reuse::{self, ReuseIdentity, HASH_LABEL, SCHEMA_LABEL, SCHEMA_VERSION},
                 ReuseError,
             };
@@ -386,8 +397,8 @@ where
             // The same snapshots are uploaded on a miss, so mutable sources cannot
             // change between identity calculation and container initialization.
             for source in container_req.copy_to_sources().collect::<Vec<_>>() {
-                prepared_copies.push(
-                    PreparedCopy::new(source)
+                copy_snapshots.push(
+                    CopySnapshot::capture(source)
                         .await
                         .map_err(ClientError::CopyToContainerError)?,
                 );
@@ -402,7 +413,7 @@ where
                     .map(|(key, value)| format!("{key}={value}"))
                     .collect();
             }
-            let digests: Vec<_> = prepared_copies
+            let digests: Vec<_> = copy_snapshots
                 .iter()
                 .map(|copy| copy.digest().to_owned())
                 .collect();
@@ -465,6 +476,7 @@ where
                 let id = existing
                     .id
                     .ok_or_else(|| crate::core::error::ContainerMissingInfo::new(&name, "Id"))?;
+                reuse::ensure_initialized(&client.config.docker_host(), &id)?;
                 let status = existing
                     .state
                     .as_ref()
@@ -488,6 +500,7 @@ where
                 // must not remove a resource still in use by another caller.
                 return tokio::time::timeout(timeout, async {
                     if restart {
+                        reuse::mark_initializing(&client.config.docker_host(), &id)?;
                         client.start_container(&id).await?;
                     }
                     let inspected = client.inspect(&id).await?;
@@ -506,6 +519,9 @@ where
                         for cmd in container_req.image().exec_after_start_async(state).await? {
                             raw.exec(cmd).await?;
                         }
+                    }
+                    if restart {
+                        reuse::complete_startup(&client.config.docker_host(), &id)?;
                     }
                     Ok(ContainerAsync::construct(
                         id,
@@ -551,6 +567,10 @@ where
         // removes the container again if starting it fails or times out
         let mut guard =
             CreatedContainerGuard::new(container_id.clone(), client.clone(), network.clone());
+        #[cfg(feature = "reusable-containers")]
+        if container_req.reuse() != crate::ReuseDirective::Never {
+            crate::core::reuse::mark_initializing(&client.config.docker_host(), &container_id)?;
+        }
         container_req
             .networks
             .connect_remaining(&client, &container_id, primary_network.as_deref())
@@ -558,8 +578,8 @@ where
 
         #[cfg(feature = "reusable-containers")]
         if container_req.reuse() != crate::ReuseDirective::Never {
-            for copy in &prepared_copies {
-                client.copy_prepared(&container_id, copy).await?;
+            for copy in copy_snapshots {
+                client.copy_snapshot(&container_id, copy).await?;
             }
         } else {
             for source in container_req.copy_to_sources().collect::<Vec<_>>() {
@@ -609,6 +629,10 @@ where
             let state = ContainerState::from_container(&container).await?;
             for cmd in container.image().exec_after_start_async(state).await? {
                 container.exec(cmd).await?;
+            }
+            #[cfg(feature = "reusable-containers")]
+            if cleanup_until_ready {
+                crate::core::reuse::complete_startup(&client.config.docker_host(), container.id())?;
             }
             guard.disarm();
 

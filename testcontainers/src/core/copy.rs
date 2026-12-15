@@ -9,9 +9,9 @@ use tar::EntryType;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 #[cfg(feature = "reusable-containers")]
-mod prepared;
+mod snapshot;
 #[cfg(feature = "reusable-containers")]
-pub(crate) use prepared::PreparedCopy;
+pub(crate) use snapshot::CopySnapshot;
 
 #[derive(Debug, Clone)]
 pub struct CopyToContainerCollection(Vec<CopyToContainer>);

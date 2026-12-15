@@ -50,7 +50,12 @@ fingerprint.
 
 Copied contents, their destination paths and permissions are included too. The
 library snapshots copied inputs before matching and uploads that same snapshot
-when creating a container. Bind-mounted file contents remain mutable data; reuse
+when creating a container. These snapshots use temporary files so large inputs
+do not need to fit in memory. File modification times do not affect matching.
+Keep source files stable while the snapshot is captured; reading a directory is
+not an atomic filesystem snapshot. Reuse does not compare the current container
+filesystem with the original copied inputs or upload them again.
+Bind-mounted file contents remain mutable data; reuse
 identifies the mount and its options without snapshotting that data.
 
 Startup timeouts, readiness conditions and log consumers do not change identity.
@@ -89,7 +94,11 @@ receive a name conflict or encounter a container that is still being prepared.
 
 A failed startup removes a newly created container unless cleanup is disabled.
 A failed readiness check while acquiring an existing reusable container does not
-remove that container. If creation is cancelled before Docker returns its ID,
+remove that container. If initialization or a restart fails or is cancelled and
+the container remains, later acquisition in the same process fails with
+`ReuseError::IncompleteStartup`. Remove that container before retrying. This
+initialization tracking does not survive process exit.
+If creation is cancelled before Docker returns its ID,
 Docker may still create the resource; it can require manual inspection and
 removal before retrying.
 

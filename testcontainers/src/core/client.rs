@@ -504,15 +504,12 @@ impl Client {
     }
 
     #[cfg(feature = "reusable-containers")]
-    pub(crate) async fn copy_prepared(
+    pub(crate) async fn copy_snapshot(
         &self,
         id: &str,
-        copy: &crate::core::copy::PreparedCopy,
+        copy: crate::core::copy::CopySnapshot,
     ) -> Result<(), ClientError> {
-        let file = copy
-            .open()
-            .await
-            .map_err(ClientError::CopyToContainerError)?;
+        let file = copy.into_file();
         let options = UploadToContainerOptionsBuilder::new()
             .path("/")
             .no_overwrite_dir_non_dir("false")

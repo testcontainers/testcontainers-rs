@@ -1,21 +1,21 @@
 use std::{
     collections::BTreeMap,
+    fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
 };
 
 use sha2::{Digest, Sha256};
-use tempfile::{NamedTempFile, TempPath};
 
 use super::{CopyDataSource, CopyToContainer, CopyToContainerError};
 
 /// An immutable copy archive whose content fingerprint and upload share one snapshot.
-pub(crate) struct PreparedCopy {
-    archive: TempPath,
+pub(crate) struct CopySnapshot {
+    archive: File,
     digest: String,
 }
 
-impl PreparedCopy {
-    pub(crate) async fn new(copy: &CopyToContainer) -> Result<Self, CopyToContainerError> {
+impl CopySnapshot {
+    pub(crate) async fn capture(copy: &CopyToContainer) -> Result<Self, CopyToContainerError> {
         let copy = copy.clone();
         super::run_blocking(move || Self::snapshot(&copy))
             .await
@@ -26,16 +26,15 @@ impl PreparedCopy {
         &self.digest
     }
 
-    pub(crate) async fn open(&self) -> Result<tokio::fs::File, CopyToContainerError> {
-        tokio::fs::File::open(&self.archive)
-            .await
-            .map_err(CopyToContainerError::IoError)
+    /// Transfer the captured payload to its single upload reader.
+    pub(crate) fn into_file(self) -> tokio::fs::File {
+        tokio::fs::File::from_std(self.archive)
     }
 
     fn snapshot(copy: &CopyToContainer) -> Result<Self, CopyToContainerError> {
-        let mut file = NamedTempFile::new().map_err(CopyToContainerError::IoError)?;
+        let mut file = tempfile::tempfile().map_err(CopyToContainerError::IoError)?;
         {
-            let mut archive = tar::Builder::new(file.as_file_mut());
+            let mut archive = tar::Builder::new(&mut file);
             match &copy.source {
                 CopyDataSource::Data(data) => {
                     super::append_tar_bytes(&mut archive, data, &copy.target)?;
@@ -49,10 +48,11 @@ impl PreparedCopy {
         file.flush().map_err(CopyToContainerError::IoError)?;
         file.seek(SeekFrom::Start(0))
             .map_err(CopyToContainerError::IoError)?;
-        let digest =
-            Self::archive_digest(file.as_file_mut()).map_err(CopyToContainerError::IoError)?;
+        let digest = Self::archive_digest(&mut file).map_err(CopyToContainerError::IoError)?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(CopyToContainerError::IoError)?;
         Ok(Self {
-            archive: file.into_temp_path(),
+            archive: file,
             digest,
         })
     }
@@ -128,7 +128,7 @@ mod tests {
 
     #[tokio::test]
     async fn content_mode_and_destination_affect_identity() {
-        let original = PreparedCopy::new(&CopyToContainer::new("content", "/data"))
+        let original = CopySnapshot::capture(&CopyToContainer::new("content", "/data"))
             .await
             .unwrap();
         for copy in [
@@ -138,7 +138,7 @@ mod tests {
         ] {
             assert_ne!(
                 original.digest(),
-                PreparedCopy::new(&copy).await.unwrap().digest()
+                CopySnapshot::capture(&copy).await.unwrap().digest()
             );
         }
     }
@@ -161,14 +161,14 @@ mod tests {
                 .set_times(std::fs::FileTimes::new().set_modified(modified))
                 .unwrap();
         }
-        let first = PreparedCopy::new(&CopyToContainer::new(first.path(), "/data"))
+        let first = CopySnapshot::capture(&CopyToContainer::new(first.path(), "/data"))
             .await
             .unwrap();
-        let second = PreparedCopy::new(&CopyToContainer::new(second.path(), "/data"))
+        let second = CopySnapshot::capture(&CopyToContainer::new(second.path(), "/data"))
             .await
             .unwrap();
         assert_eq!(first.digest(), second.digest());
-        let mut archive = tar::Archive::new(std::fs::File::open(&first.archive).unwrap());
+        let mut archive = tar::Archive::new(first.archive);
         let mut paths = archive
             .entries()
             .unwrap()
@@ -191,21 +191,15 @@ mod tests {
         let source = directory.path().join("source");
         std::fs::write(&source, "original").unwrap();
         let copy = CopyToContainer::new(source.clone(), "/data");
-        let prepared = PreparedCopy::new(&copy).await.unwrap();
+        let prepared = CopySnapshot::capture(&copy).await.unwrap();
         let original_digest = prepared.digest().to_owned();
         std::fs::write(source, "changed").unwrap();
-        let changed = PreparedCopy::new(&copy).await.unwrap();
+        let changed = CopySnapshot::capture(&copy).await.unwrap();
         assert_ne!(prepared.digest(), changed.digest());
         let mut bytes = Vec::new();
-        prepared
-            .open()
-            .await
-            .unwrap()
-            .read_to_end(&mut bytes)
-            .await
-            .unwrap();
+        prepared.into_file().read_to_end(&mut bytes).await.unwrap();
         assert_eq!(
-            PreparedCopy::archive_digest(io::Cursor::new(&bytes)).unwrap(),
+            CopySnapshot::archive_digest(io::Cursor::new(&bytes)).unwrap(),
             original_digest
         );
         let mut archive = tar::Archive::new(io::Cursor::new(bytes));
@@ -223,17 +217,17 @@ mod tests {
         let source = directory.path().join("source");
         std::fs::write(&source, "content").unwrap();
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o640)).unwrap();
-        let first = PreparedCopy::new(&CopyToContainer::new(source.clone(), "/data"))
+        let first = CopySnapshot::capture(&CopyToContainer::new(source.clone(), "/data"))
             .await
             .unwrap();
         let link = directory.path().join("link");
         symlink(&source, &link).unwrap();
-        let followed = PreparedCopy::new(&CopyToContainer::new(link, "/data"))
+        let followed = CopySnapshot::capture(&CopyToContainer::new(link, "/data"))
             .await
             .unwrap();
         assert_eq!(first.digest(), followed.digest());
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let changed = PreparedCopy::new(&CopyToContainer::new(source, "/data"))
+        let changed = CopySnapshot::capture(&CopyToContainer::new(source, "/data"))
             .await
             .unwrap();
         assert_ne!(first.digest(), changed.digest());
@@ -285,15 +279,9 @@ mod tests {
         for path in [directory.path(), source.as_path()] {
             let copy = CopyToContainer::new(path, "/data");
             let ordinary = copy.tar().await.unwrap();
-            let prepared = PreparedCopy::new(&copy).await.unwrap();
+            let prepared = CopySnapshot::capture(&copy).await.unwrap();
             let mut upload = Vec::new();
-            prepared
-                .open()
-                .await
-                .unwrap()
-                .read_to_end(&mut upload)
-                .await
-                .unwrap();
+            prepared.into_file().read_to_end(&mut upload).await.unwrap();
             assert_eq!(metadata(&ordinary), metadata(&upload));
         }
     }
@@ -310,15 +298,9 @@ mod tests {
             .success());
         let copy = CopyToContainer::new(directory.path(), "/data");
         let ordinary = copy.tar().await.unwrap();
-        let prepared = PreparedCopy::new(&copy).await.unwrap();
+        let prepared = CopySnapshot::capture(&copy).await.unwrap();
         let mut upload = Vec::new();
-        prepared
-            .open()
-            .await
-            .unwrap()
-            .read_to_end(&mut upload)
-            .await
-            .unwrap();
+        prepared.into_file().read_to_end(&mut upload).await.unwrap();
         let mut ordinary_archive = tar::Archive::new(io::Cursor::new(ordinary));
         let mut prepared_archive = tar::Archive::new(io::Cursor::new(upload));
         let ordinary = ordinary_archive
@@ -351,7 +333,7 @@ mod tests {
                 .append_data(&mut header, "device", io::empty())
                 .unwrap();
             let bytes = archive.into_inner().unwrap();
-            PreparedCopy::archive_digest(io::Cursor::new(bytes)).unwrap()
+            CopySnapshot::archive_digest(io::Cursor::new(bytes)).unwrap()
         }
         let first = fingerprint(1, 3);
         assert_ne!(first, fingerprint(1, 5));
