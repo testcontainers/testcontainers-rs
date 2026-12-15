@@ -253,7 +253,12 @@ pub trait ImageExt<I: Image> {
 
     /// Adds the log consumer to the container.
     ///
-    /// Allows to follow the container logs for the whole lifecycle of the container, starting from the creation.
+    /// Follows container logs from creation until its handle is removed or dropped.
+    ///
+    /// On a current-thread Tokio runtime (including the default `#[tokio::test]`),
+    /// call [`ContainerAsync::rm`](crate::ContainerAsync::rm) explicitly to wait for
+    /// pending log delivery. Drop cancels it on these runtimes. See [`LogConsumer`]
+    /// for delivery and cleanup behavior.
     fn with_log_consumer(self, log_consumer: impl LogConsumer + 'static) -> ContainerRequest<I>;
 
     /// Applies a custom modifier to the Docker `HostConfig` used for container creation.

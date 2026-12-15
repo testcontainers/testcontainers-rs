@@ -1,5 +1,6 @@
-use std::{fmt, ops::Deref, sync::Arc};
+use std::{fmt, ops::Deref, sync::Arc, time::Duration};
 
+use self::log_consumer::LogConsumerTask;
 #[cfg(feature = "host-port-exposure")]
 use super::host::HostPortExposure;
 use crate::{
@@ -10,11 +11,8 @@ use crate::{
     ContainerRequest, Image,
 };
 
-mod log_consumer;
-
-use self::log_consumer::LogConsumerTask;
-
 pub(super) mod exec;
+mod log_consumer;
 pub(crate) mod raw;
 
 /// Represents a running docker container that has been started using an async client.
@@ -103,9 +101,7 @@ where
         };
 
         if !log_consumers.is_empty() {
-            let runtime = tokio::runtime::Handle::current();
             container.log_task = Some(LogConsumerTask::start(
-                &runtime,
                 container.docker_client().clone(),
                 container.id().to_owned(),
                 log_consumers,
@@ -230,15 +226,14 @@ struct ContainerCleanup {
 }
 
 impl ContainerCleanup {
+    const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
     async fn remove(self) -> Result<()> {
         if let Some(logs) = self.logs {
             // Keep the existing forced-removal semantics; first close the log stream
             // while the container and its buffered Docker logs still exist.
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                self.client.stop(&self.id, Some(0)),
-            )
-            .await
+            match tokio::time::timeout(Self::STOP_TIMEOUT, self.client.stop(&self.id, Some(0)))
+                .await
             {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => log::debug!(
@@ -250,7 +245,7 @@ impl ContainerCleanup {
                     self.id
                 ),
             }
-            logs.drain().await;
+            logs.drain(&self.id).await;
         }
         self.client.rm(&self.id).await?;
         Ok(())
@@ -311,8 +306,9 @@ where
             let id = self.id().to_string();
             let command = self.docker_client().config.command();
             let mut cleanup = self.cleanup();
-            if tokio::runtime::Handle::current().runtime_flavor()
-                == tokio::runtime::RuntimeFlavor::CurrentThread
+            if cleanup.logs.is_some()
+                && tokio::runtime::Handle::current().runtime_flavor()
+                    == tokio::runtime::RuntimeFlavor::CurrentThread
             {
                 // Drop blocks the caller's only executor thread. Cancel its log
                 // task rather than waiting for work that cannot make progress.
