@@ -746,3 +746,51 @@ async fn lock_wait_and_readiness_share_one_timeout_budget() -> anyhow::Result<()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn maximum_startup_timeout_supports_creation_acquisition_and_restart() -> anyhow::Result<()> {
+    let scope = scope();
+    let request = || image(&scope).with_startup_timeout(Duration::MAX);
+    let first = request().start().await?;
+    let borrower = request().start().await?;
+    first.stop().await?;
+    let restarted = request().start().await?;
+    let same = first.id() == borrower.id() && first.id() == restarted.id();
+    remove_all(vec![first, borrower, restarted]).await?;
+    assert!(same);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fast_exit_does_not_move_the_restart_readiness_boundary() -> anyhow::Result<()> {
+    use futures::TryStreamExt;
+    use testcontainers::bollard::query_parameters::WaitContainerOptions;
+
+    let scope = scope();
+    let request = || {
+        GenericImage::new("alpine", "3.22")
+            .with_wait_for(WaitFor::message_on_stdout("READY"))
+            .with_cmd(["sh", "-c", "echo READY"])
+            .with_label(SCOPE_LABEL, &scope)
+            .with_reuse(ReuseDirective::Always)
+            .with_startup_timeout(Duration::from_secs(20))
+    };
+    let first = request().start().await?;
+    let docker = testcontainers::core::client::docker_client_instance().await?;
+    docker
+        .wait_container(first.id(), None::<WaitContainerOptions>)
+        .try_next()
+        .await?;
+    let restarted = request().start().await?;
+    docker
+        .wait_container(restarted.id(), None::<WaitContainerOptions>)
+        .try_next()
+        .await?;
+    // Another restart must remain possible: successful readiness clears the
+    // initialization marker even when the command has already exited.
+    let next = request().start().await?;
+    let same = first.id() == restarted.id() && first.id() == next.id();
+    remove_all(vec![first, restarted, next]).await?;
+    assert!(same);
+    Ok(())
+}

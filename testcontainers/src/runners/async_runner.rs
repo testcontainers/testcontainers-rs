@@ -11,6 +11,7 @@ use bollard::{
 
 #[cfg(feature = "reusable-containers")]
 use self::reuse::ReuseRequest;
+use self::startup::StartupDeadline;
 #[cfg(feature = "host-port-exposure")]
 use crate::core::containers::host::HostPortExposure;
 #[cfg(feature = "reusable-containers")]
@@ -22,7 +23,7 @@ use crate::{
         async_drop,
         client::{Client, ClientError},
         env,
-        error::{Result, WaitContainerError},
+        error::Result,
         mounts::{AccessMode, Mount, MountType},
         network::Network,
         CgroupnsMode, ContainerState,
@@ -32,6 +33,7 @@ use crate::{
 
 #[cfg(feature = "reusable-containers")]
 mod reuse;
+mod startup;
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -388,7 +390,7 @@ where
         #[cfg(feature = "reusable-containers")]
         let reuse_deadline = reuse.as_ref().map(ReuseRequest::deadline);
         #[cfg(not(feature = "reusable-containers"))]
-        let reuse_deadline: Option<tokio::time::Instant> = None;
+        let reuse_deadline: Option<StartupDeadline> = None;
 
         let create = async {
             let network = container_req.networks.resolve(&client).await?;
@@ -490,15 +492,15 @@ where
             };
             match reuse_deadline {
                 Some(_) => initialize.await,
-                None => tokio::time::timeout(startup_timeout, initialize)
-                    .await
-                    .map_err(|_| WaitContainerError::StartupTimeout)?,
+                None => {
+                    StartupDeadline::new(startup_timeout)
+                        .run(initialize)
+                        .await?
+                }
             }
         };
         match reuse_deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, create)
-                .await
-                .map_err(|_| WaitContainerError::StartupTimeout)?,
+            Some(deadline) => deadline.run(create).await?,
             None => create.await,
         }
     }
@@ -559,7 +561,7 @@ mod tests {
     #[cfg(feature = "reusable-containers")]
     use crate::{core::reuse::session_id, ReuseDirective};
     use crate::{
-        core::{BuildImageOptions, IntoContainerPort, WaitFor},
+        core::{error::WaitContainerError, BuildImageOptions, IntoContainerPort, WaitFor},
         images::generic::GenericImage,
         runners::AsyncBuilder,
         GenericBuildableImage, ImageExt,

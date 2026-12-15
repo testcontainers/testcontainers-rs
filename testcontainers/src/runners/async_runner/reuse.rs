@@ -4,9 +4,9 @@ use bollard::{
     models::{ContainerCreateBody, ContainerStateStatusEnum},
     query_parameters::{CreateContainerOptions, CreateContainerOptionsBuilder},
 };
-use tokio::{sync::OwnedMutexGuard, time::Instant};
+use tokio::sync::OwnedMutexGuard;
 
-use super::DEFAULT_STARTUP_TIMEOUT;
+use super::{startup::StartupDeadline, DEFAULT_STARTUP_TIMEOUT};
 #[cfg(feature = "host-port-exposure")]
 use crate::core::containers::host::HostPortExposure;
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
         client::{Client, ClientError},
         containers::async_container::raw::RawContainer,
         copy::CopySnapshot,
-        error::{ContainerMissingInfo, Result, WaitContainerError},
+        error::{ContainerMissingInfo, Result},
         reuse::{session_id, ReuseCoordinator, ReuseIdentity},
         ContainerState, ReuseError,
     },
@@ -28,7 +28,7 @@ pub(super) struct ReuseRequest {
     session: Option<String>,
     copies: Vec<CopySnapshot>,
     coordinator: ReuseCoordinator,
-    deadline: Instant,
+    deadline: StartupDeadline,
     _lock: OwnedMutexGuard<()>,
 }
 
@@ -70,10 +70,8 @@ impl ReuseRequest {
         let name = identity.container_name(request.container_name().as_deref(), session.as_deref());
         let coordinator = ReuseCoordinator::new(client.config.docker_host());
         let timeout = request.startup_timeout().unwrap_or(DEFAULT_STARTUP_TIMEOUT);
-        let deadline = Instant::now() + timeout;
-        let lock = tokio::time::timeout_at(deadline, coordinator.lock(&name))
-            .await
-            .map_err(|_| WaitContainerError::StartupTimeout)??;
+        let deadline = StartupDeadline::new(timeout);
+        let lock = deadline.run(coordinator.lock(&name)).await??;
         identity.apply_labels(
             config.labels.get_or_insert_with(Default::default),
             session.as_deref(),
@@ -93,14 +91,21 @@ impl ReuseRequest {
     }
 
     pub(super) async fn find(&self, client: &Client) -> Result<Option<ExistingContainer<'_>>> {
-        let inspected = tokio::time::timeout_at(self.deadline, client.inspect_optional(&self.name))
-            .await
-            .map_err(|_| WaitContainerError::StartupTimeout)??;
+        let inspected = self
+            .deadline
+            .run(client.inspect_optional(&self.name))
+            .await??;
         let Some(existing) = inspected else {
             return Ok(None);
         };
         self.identity
             .validate_container(&self.name, self.session.as_deref(), &existing)?;
+        // Capture the previous run before restart: the next run may exit before
+        // a subsequent inspect, changing FinishedAt again.
+        let readiness_since = existing
+            .state
+            .as_ref()
+            .and_then(|state| state.finished_at.clone());
         let id = existing
             .id
             .ok_or_else(|| ContainerMissingInfo::new(&self.name, "Id"))?;
@@ -127,10 +132,11 @@ impl ReuseRequest {
             state,
             coordinator: &self.coordinator,
             deadline: self.deadline,
+            readiness_since,
         }))
     }
 
-    pub(super) fn deadline(&self) -> Instant {
+    pub(super) fn deadline(&self) -> StartupDeadline {
         self.deadline
     }
 
@@ -151,7 +157,8 @@ pub(super) struct ExistingContainer<'a> {
     id: String,
     state: ExistingState,
     coordinator: &'a ReuseCoordinator,
-    deadline: Instant,
+    deadline: StartupDeadline,
+    readiness_since: Option<String>,
 }
 
 enum ExistingState {
@@ -167,46 +174,44 @@ impl ExistingContainer<'_> {
         #[cfg(feature = "host-port-exposure")] host_port_exposure: Option<HostPortExposure>,
     ) -> Result<ContainerAsync<I>> {
         // A borrower does not own rollback: failure must preserve existing resources.
-        tokio::time::timeout_at(self.deadline, async {
-            request.networks.verify_reuse(&client, &self.id).await?;
-            let networks = request.networks.resolve(&client).await?;
-            match self.state {
-                ExistingState::Stopped => {
-                    self.coordinator.begin_initialization(&self.id)?;
-                    client.start_container(&self.id).await?;
+        self.deadline
+            .run(async {
+                request.networks.verify_reuse(&client, &self.id).await?;
+                let networks = request.networks.resolve(&client).await?;
+                match self.state {
+                    ExistingState::Stopped => {
+                        self.coordinator.begin_initialization(&self.id)?;
+                        client.start_container(&self.id).await?;
+                    }
+                    ExistingState::Running => {}
                 }
-                ExistingState::Running => {}
-            }
-            let inspected = client.inspect(&self.id).await?;
-            // StartedAt can be recorded after the first log of this run. The
-            // previous FinishedAt remains available after restart and precedes
-            // immediate startup output; the zero value covers the initial run.
-            let raw = RawContainer::new(self.id.clone(), client.clone())
-                .with_readiness_since(inspected.state.and_then(|state| state.finished_at));
-            if let ExistingState::Stopped = self.state {
-                let state = ContainerState::from_raw(&raw).await?;
-                for command in request.image().exec_before_ready(state)? {
-                    raw.exec(command).await?;
+                // StartedAt can follow the first log. Use the previous FinishedAt,
+                // captured before startup, so immediate output remains visible.
+                let raw = RawContainer::new(self.id.clone(), client.clone())
+                    .with_readiness_since(self.readiness_since);
+                if let ExistingState::Stopped = self.state {
+                    let state = ContainerState::from_raw(&raw).await?;
+                    for command in request.image().exec_before_ready(state)? {
+                        raw.exec(command).await?;
+                    }
                 }
-            }
-            raw.block_until_ready(request.ready_conditions()).await?;
-            if let ExistingState::Stopped = self.state {
-                let state = ContainerState::from_raw(&raw).await?;
-                for command in request.image().exec_after_start_async(state).await? {
-                    raw.exec(command).await?;
+                raw.block_until_ready(request.ready_conditions()).await?;
+                if let ExistingState::Stopped = self.state {
+                    let state = ContainerState::from_raw(&raw).await?;
+                    for command in request.image().exec_after_start_async(state).await? {
+                        raw.exec(command).await?;
+                    }
+                    self.coordinator.clear_initialization(&self.id)?;
                 }
-                self.coordinator.clear_initialization(&self.id)?;
-            }
-            Ok(ContainerAsync::construct(
-                self.id,
-                client,
-                request,
-                networks,
-                #[cfg(feature = "host-port-exposure")]
-                host_port_exposure,
-            ))
-        })
-        .await
-        .map_err(|_| WaitContainerError::StartupTimeout)?
+                Ok(ContainerAsync::construct(
+                    self.id,
+                    client,
+                    request,
+                    networks,
+                    #[cfg(feature = "host-port-exposure")]
+                    host_port_exposure,
+                ))
+            })
+            .await?
     }
 }
