@@ -8,6 +8,7 @@ use url::Host;
 
 use crate::{
     core::{
+        containers::async_container::raw::RawContainer,
         copy::CopyToContainer,
         error::Result,
         mounts::Mount,
@@ -159,9 +160,7 @@ impl ContainerState {
         Self::from_raw(container).await
     }
 
-    pub(crate) async fn from_raw(
-        container: &crate::core::containers::async_container::raw::RawContainer,
-    ) -> Result<Self> {
+    pub(crate) async fn from_raw(container: &RawContainer) -> Result<Self> {
         Ok(Self {
             id: container.id().into(),
             host: container.get_host().await?,

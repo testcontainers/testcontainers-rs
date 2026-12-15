@@ -1,6 +1,8 @@
 use std::error::Error;
 
 use crate::core::logs::WaitLogError;
+#[cfg(feature = "reusable-containers")]
+use crate::core::ReuseError;
 pub use crate::core::{client::ClientError, env::ConfigurationError, ContainerPort};
 
 pub type Result<T> = std::result::Result<T, TestcontainersError>;
@@ -13,7 +15,7 @@ pub enum TestcontainersError {
     Client(#[from] ClientError),
     #[cfg(feature = "reusable-containers")]
     #[error(transparent)]
-    Reuse(#[from] crate::core::ReuseError),
+    Reuse(#[from] ReuseError),
     #[error("container is not ready: {0}")]
     WaitContainer(#[from] WaitContainerError),
     /// Represents an error when a container does not expose a specified port

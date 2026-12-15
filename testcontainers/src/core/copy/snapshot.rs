@@ -5,8 +5,12 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
+use tokio::{fs::File as AsyncFile, io::AsyncRead};
 
-use super::{CopyDataSource, CopyToContainer, CopyToContainerError};
+use super::{
+    append_tar_bytes, append_tar_file, run_blocking, CopyDataSource, CopyToContainer,
+    CopyToContainerError,
+};
 
 /// An immutable copy archive whose content fingerprint and upload share one snapshot.
 pub(crate) struct CopySnapshot {
@@ -17,7 +21,7 @@ pub(crate) struct CopySnapshot {
 impl CopySnapshot {
     pub(crate) async fn capture(copy: &CopyToContainer) -> Result<Self, CopyToContainerError> {
         let copy = copy.clone();
-        super::run_blocking(move || Self::snapshot(&copy))
+        run_blocking(move || Self::capture_blocking(&copy))
             .await
             .map_err(CopyToContainerError::IoError)?
     }
@@ -27,20 +31,20 @@ impl CopySnapshot {
     }
 
     /// Transfer the captured payload to its single upload reader.
-    pub(crate) fn into_file(self) -> tokio::fs::File {
-        tokio::fs::File::from_std(self.archive)
+    pub(crate) fn into_reader(self) -> impl AsyncRead + Unpin + Send {
+        AsyncFile::from_std(self.archive)
     }
 
-    fn snapshot(copy: &CopyToContainer) -> Result<Self, CopyToContainerError> {
+    fn capture_blocking(copy: &CopyToContainer) -> Result<Self, CopyToContainerError> {
         let mut file = tempfile::tempfile().map_err(CopyToContainerError::IoError)?;
         {
             let mut archive = tar::Builder::new(&mut file);
             match &copy.source {
                 CopyDataSource::Data(data) => {
-                    super::append_tar_bytes(&mut archive, data, &copy.target)?;
+                    append_tar_bytes(&mut archive, data, &copy.target)?;
                 }
                 CopyDataSource::File(source) => {
-                    super::append_tar_file(&mut archive, source, &copy.target)?;
+                    append_tar_file(&mut archive, source, &copy.target)?;
                 }
             }
             archive.finish().map_err(CopyToContainerError::IoError)?;
@@ -69,8 +73,8 @@ impl CopySnapshot {
             let entry_type = header.entry_type();
             digest.update([entry_type.as_byte()]);
             digest.update((header.mode()? & 0o7777).to_be_bytes());
-            digest.update(numeric(header.uid(), &header.as_old().uid)?.to_be_bytes());
-            digest.update(numeric(header.gid(), &header.as_old().gid)?.to_be_bytes());
+            digest.update(numeric_field(header.uid(), &header.as_old().uid)?.to_be_bytes());
+            digest.update(numeric_field(header.gid(), &header.as_old().gid)?.to_be_bytes());
             digest.update(header.size()?.to_be_bytes());
             let (major, minor) =
                 if entry_type.is_character_special() || entry_type.is_block_special() {
@@ -110,7 +114,8 @@ impl CopySnapshot {
     }
 }
 
-fn numeric(value: io::Result<u64>, field: &[u8]) -> io::Result<u64> {
+// Byte-backed entries may leave UID/GID fields blank; Docker treats them as zero.
+fn numeric_field(value: io::Result<u64>, field: &[u8]) -> io::Result<u64> {
     if field.iter().all(|&byte| byte == 0 || byte == b' ') {
         Ok(0)
     } else {
@@ -124,7 +129,8 @@ mod tests {
 
     use tokio::io::AsyncReadExt;
 
-    use super::{super::CopyTargetOptions, *};
+    use super::*;
+    use crate::core::copy::CopyTargetOptions;
 
     #[tokio::test]
     async fn content_mode_and_destination_affect_identity() {
@@ -191,13 +197,17 @@ mod tests {
         let source = directory.path().join("source");
         std::fs::write(&source, "original").unwrap();
         let copy = CopyToContainer::new(source.clone(), "/data");
-        let prepared = CopySnapshot::capture(&copy).await.unwrap();
-        let original_digest = prepared.digest().to_owned();
+        let snapshot = CopySnapshot::capture(&copy).await.unwrap();
+        let original_digest = snapshot.digest().to_owned();
         std::fs::write(source, "changed").unwrap();
         let changed = CopySnapshot::capture(&copy).await.unwrap();
-        assert_ne!(prepared.digest(), changed.digest());
+        assert_ne!(snapshot.digest(), changed.digest());
         let mut bytes = Vec::new();
-        prepared.into_file().read_to_end(&mut bytes).await.unwrap();
+        snapshot
+            .into_reader()
+            .read_to_end(&mut bytes)
+            .await
+            .unwrap();
         assert_eq!(
             CopySnapshot::archive_digest(io::Cursor::new(&bytes)).unwrap(),
             original_digest
@@ -238,7 +248,7 @@ mod tests {
     async fn upload_preserves_the_metadata_of_ordinary_copy() {
         use std::collections::BTreeMap;
 
-        fn numeric(value: io::Result<u64>, field: &[u8]) -> u64 {
+        fn numeric_field(value: io::Result<u64>, field: &[u8]) -> u64 {
             if field.iter().all(|&byte| byte == 0 || byte == b' ') {
                 0
             } else {
@@ -257,9 +267,9 @@ mod tests {
                         entry.path().unwrap().into_owned(),
                         (
                             header.mode().unwrap(),
-                            numeric(header.uid(), &header.as_old().uid),
-                            numeric(header.gid(), &header.as_old().gid),
-                            numeric(header.mtime(), &header.as_old().mtime),
+                            numeric_field(header.uid(), &header.as_old().uid),
+                            numeric_field(header.gid(), &header.as_old().gid),
+                            numeric_field(header.mtime(), &header.as_old().mtime),
                         ),
                     )
                 })
@@ -279,9 +289,13 @@ mod tests {
         for path in [directory.path(), source.as_path()] {
             let copy = CopyToContainer::new(path, "/data");
             let ordinary = copy.tar().await.unwrap();
-            let prepared = CopySnapshot::capture(&copy).await.unwrap();
+            let snapshot = CopySnapshot::capture(&copy).await.unwrap();
             let mut upload = Vec::new();
-            prepared.into_file().read_to_end(&mut upload).await.unwrap();
+            snapshot
+                .into_reader()
+                .read_to_end(&mut upload)
+                .await
+                .unwrap();
             assert_eq!(metadata(&ordinary), metadata(&upload));
         }
     }
@@ -298,25 +312,29 @@ mod tests {
             .success());
         let copy = CopyToContainer::new(directory.path(), "/data");
         let ordinary = copy.tar().await.unwrap();
-        let prepared = CopySnapshot::capture(&copy).await.unwrap();
+        let snapshot = CopySnapshot::capture(&copy).await.unwrap();
         let mut upload = Vec::new();
-        prepared.into_file().read_to_end(&mut upload).await.unwrap();
+        snapshot
+            .into_reader()
+            .read_to_end(&mut upload)
+            .await
+            .unwrap();
         let mut ordinary_archive = tar::Archive::new(io::Cursor::new(ordinary));
-        let mut prepared_archive = tar::Archive::new(io::Cursor::new(upload));
+        let mut snapshot_archive = tar::Archive::new(io::Cursor::new(upload));
         let ordinary = ordinary_archive
             .entries()
             .unwrap()
             .map(|entry| entry.unwrap())
             .find(|entry| entry.path().unwrap() == std::path::Path::new("data/pipe"))
             .unwrap();
-        let prepared = prepared_archive
+        let snapshot = snapshot_archive
             .entries()
             .unwrap()
             .map(|entry| entry.unwrap())
             .find(|entry| entry.path().unwrap() == std::path::Path::new("data/pipe"))
             .unwrap();
-        assert_eq!(ordinary.header().as_bytes(), prepared.header().as_bytes());
-        assert!(prepared.header().entry_type().is_fifo());
+        assert_eq!(ordinary.header().as_bytes(), snapshot.header().as_bytes());
+        assert!(snapshot.header().entry_type().is_fifo());
     }
 
     #[test]

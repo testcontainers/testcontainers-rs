@@ -1,0 +1,198 @@
+use std::{collections::BTreeMap, sync::Arc};
+
+use bollard::{
+    models::{ContainerCreateBody, ContainerStateStatusEnum},
+    query_parameters::{CreateContainerOptions, CreateContainerOptionsBuilder},
+};
+use tokio::sync::OwnedMutexGuard;
+
+use super::DEFAULT_STARTUP_TIMEOUT;
+#[cfg(feature = "host-port-exposure")]
+use crate::core::containers::host::HostPortExposure;
+use crate::{
+    core::{
+        client::{Client, ClientError},
+        containers::async_container::raw::RawContainer,
+        copy::CopySnapshot,
+        error::{ContainerMissingInfo, Result, WaitContainerError},
+        reuse::{session_id, ReuseCoordinator, ReuseIdentity},
+        ContainerState, ReuseError,
+    },
+    ContainerAsync, ContainerRequest, Image, ReuseDirective,
+};
+
+/// Holds captured inputs and serializes this request until startup or rollback finishes.
+pub(super) struct ReuseRequest {
+    name: String,
+    identity: ReuseIdentity,
+    session: Option<String>,
+    copies: Vec<CopySnapshot>,
+    coordinator: ReuseCoordinator,
+    _lock: OwnedMutexGuard<()>,
+}
+
+impl ReuseRequest {
+    pub(super) async fn prepare<I: Image>(
+        client: &Client,
+        request: &ContainerRequest<I>,
+        config: &mut ContainerCreateBody,
+        options: &mut Option<CreateContainerOptions>,
+    ) -> Result<Option<Self>> {
+        let session = match request.reuse() {
+            ReuseDirective::Never => return Ok(None),
+            ReuseDirective::CurrentSession => Some(session_id().to_string()),
+            ReuseDirective::Always => None,
+        };
+        // Hash and upload the same captured payload, even if a source changes later.
+        let mut copies = Vec::new();
+        // Image implementations need not return a Send iterator. Keep only its
+        // references across await points, without copying the source payloads.
+        for source in request.copy_to_sources().collect::<Vec<_>>() {
+            copies.push(
+                CopySnapshot::capture(source)
+                    .await
+                    .map_err(ClientError::CopyToContainerError)?,
+            );
+        }
+        if let Some(env) = config.env.as_mut() {
+            let values: BTreeMap<_, _> = env
+                .iter()
+                .filter_map(|entry| entry.split_once('='))
+                .collect();
+            *env = values
+                .into_iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect();
+        }
+        let digests: Vec<_> = copies.iter().map(|copy| copy.digest().to_owned()).collect();
+        let identity = ReuseIdentity::new(config, options.as_ref(), request.networks(), &digests)?;
+        let name = identity.container_name(request.container_name().as_deref(), session.as_deref());
+        let coordinator = ReuseCoordinator::new(client.config.docker_host());
+        let timeout = request.startup_timeout().unwrap_or(DEFAULT_STARTUP_TIMEOUT);
+        let lock = tokio::time::timeout(timeout, coordinator.lock(&name))
+            .await
+            .map_err(|_| WaitContainerError::StartupTimeout)??;
+        identity.apply_labels(
+            config.labels.get_or_insert_with(Default::default),
+            session.as_deref(),
+        );
+        options
+            .get_or_insert_with(|| CreateContainerOptionsBuilder::new().build())
+            .name = Some(name.clone());
+        Ok(Some(Self {
+            name,
+            identity,
+            session,
+            copies,
+            coordinator,
+            _lock: lock,
+        }))
+    }
+
+    pub(super) async fn find(&self, client: &Client) -> Result<Option<ExistingContainer<'_>>> {
+        let Some(existing) = client.inspect_optional(&self.name).await? else {
+            return Ok(None);
+        };
+        self.identity
+            .validate_container(&self.name, self.session.as_deref(), &existing)?;
+        let id = existing
+            .id
+            .ok_or_else(|| ContainerMissingInfo::new(&self.name, "Id"))?;
+        self.coordinator.ensure_initialized(&id)?;
+        let status = existing
+            .state
+            .as_ref()
+            .and_then(|state| state.status.as_ref());
+        let state = match status {
+            Some(ContainerStateStatusEnum::RUNNING) => ExistingState::Running,
+            Some(ContainerStateStatusEnum::EXITED) => ExistingState::Stopped,
+            _ => {
+                return Err(ReuseError::InvalidState {
+                    id,
+                    state: status
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "unknown".to_owned()),
+                }
+                .into())
+            }
+        };
+        Ok(Some(ExistingContainer {
+            id,
+            state,
+            coordinator: &self.coordinator,
+        }))
+    }
+
+    pub(super) fn coordinator(&self) -> &ReuseCoordinator {
+        &self.coordinator
+    }
+
+    pub(super) async fn upload_copies(&mut self, client: &Client, id: &str) -> Result<()> {
+        for copy in self.copies.drain(..) {
+            client.upload_archive(id, copy.into_reader()).await?;
+        }
+        Ok(())
+    }
+}
+
+/// A verified existing resource. It borrows the request so its startup lock stays held.
+pub(super) struct ExistingContainer<'a> {
+    id: String,
+    state: ExistingState,
+    coordinator: &'a ReuseCoordinator,
+}
+
+enum ExistingState {
+    Running,
+    Stopped,
+}
+
+impl ExistingContainer<'_> {
+    pub(super) async fn acquire<I: Image>(
+        self,
+        client: Arc<Client>,
+        request: ContainerRequest<I>,
+        #[cfg(feature = "host-port-exposure")] host_port_exposure: Option<HostPortExposure>,
+    ) -> Result<ContainerAsync<I>> {
+        request.networks.verify_reuse(&client, &self.id).await?;
+        let networks = request.networks.resolve(&client).await?;
+        let timeout = request.startup_timeout().unwrap_or(DEFAULT_STARTUP_TIMEOUT);
+        // A borrower does not own rollback: failure must preserve existing resources.
+        tokio::time::timeout(timeout, async {
+            match self.state {
+                ExistingState::Stopped => {
+                    self.coordinator.begin_initialization(&self.id)?;
+                    client.start_container(&self.id).await?;
+                }
+                ExistingState::Running => {}
+            }
+            let inspected = client.inspect(&self.id).await?;
+            let raw = RawContainer::new(self.id.clone(), client.clone())
+                .with_readiness_since(inspected.state.and_then(|state| state.started_at));
+            if let ExistingState::Stopped = self.state {
+                let state = ContainerState::from_raw(&raw).await?;
+                for command in request.image().exec_before_ready(state)? {
+                    raw.exec(command).await?;
+                }
+            }
+            raw.block_until_ready(request.ready_conditions()).await?;
+            if let ExistingState::Stopped = self.state {
+                let state = ContainerState::from_raw(&raw).await?;
+                for command in request.image().exec_after_start_async(state).await? {
+                    raw.exec(command).await?;
+                }
+                self.coordinator.clear_initialization(&self.id)?;
+            }
+            Ok(ContainerAsync::construct(
+                self.id,
+                client,
+                request,
+                networks,
+                #[cfg(feature = "host-port-exposure")]
+                host_port_exposure,
+            ))
+        })
+        .await
+        .map_err(|_| WaitContainerError::StartupTimeout)?
+    }
+}

@@ -41,8 +41,9 @@ impl RawContainer {
     }
 
     #[cfg(feature = "reusable-containers")]
-    pub(crate) fn set_readiness_since(&mut self, since: Option<String>) {
+    pub(crate) fn with_readiness_since(mut self, since: Option<String>) -> Self {
         self.readiness_since = since;
+        self
     }
 
     #[cfg(feature = "reusable-containers")]

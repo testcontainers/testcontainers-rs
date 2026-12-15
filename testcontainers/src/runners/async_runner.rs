@@ -2,14 +2,21 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bollard::{
+    errors::Error as BollardError,
     models::{
         ContainerCreateBody, HostConfig, HostConfigCgroupnsModeEnum, PortBinding, ResourcesUlimits,
     },
     query_parameters::{CreateContainerOptions, CreateContainerOptionsBuilder},
 };
 
+#[cfg(feature = "reusable-containers")]
+use self::reuse::ReuseRequest;
 #[cfg(feature = "host-port-exposure")]
 use crate::core::containers::host::HostPortExposure;
+#[cfg(feature = "reusable-containers")]
+use crate::core::reuse::ReuseCoordinator;
+#[cfg(all(feature = "reusable-containers", feature = "host-port-exposure"))]
+use crate::{core::ReuseError, ReuseDirective};
 use crate::{
     core::{
         async_drop,
@@ -17,10 +24,14 @@ use crate::{
         env,
         error::{Result, WaitContainerError},
         mounts::{AccessMode, Mount, MountType},
+        network::Network,
         CgroupnsMode, ContainerState,
     },
     ContainerAsync, ContainerRequest, Image,
 };
+
+#[cfg(feature = "reusable-containers")]
+mod reuse;
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -34,20 +45,25 @@ struct CreatedContainerGuard {
     client: Arc<Client>,
     armed: bool,
     // Retain managed networks until container removal has completed.
-    _networks: Vec<Arc<crate::core::network::Network>>,
+    _networks: Vec<Arc<Network>>,
+    #[cfg(feature = "reusable-containers")]
+    reuse: Option<ReuseCoordinator>,
 }
 
 impl CreatedContainerGuard {
     fn new(
         id: String,
         client: Arc<Client>,
-        networks: Vec<Arc<crate::core::network::Network>>,
+        networks: Vec<Arc<Network>>,
+        #[cfg(feature = "reusable-containers")] reuse: Option<ReuseCoordinator>,
     ) -> Self {
         Self {
             id,
             client,
             armed: true,
             _networks: networks,
+            #[cfg(feature = "reusable-containers")]
+            reuse,
         }
     }
 
@@ -65,6 +81,8 @@ impl Drop for CreatedContainerGuard {
         let id = self.id.clone();
         let client = self.client.clone();
         let command = client.config.command();
+        #[cfg(feature = "reusable-containers")]
+        let reuse = self.reuse.clone();
 
         async_drop::async_drop(async move {
             log::trace!("Container {id} did not finish startup, cleaning up");
@@ -74,15 +92,17 @@ impl Drop for CreatedContainerGuard {
                     // can still remove it on a termination signal
                     Ok(())
                     | Err(ClientError::RemoveContainer(
-                        bollard::errors::Error::DockerResponseServerError {
+                        BollardError::DockerResponseServerError {
                             status_code: 404, ..
                         },
                     )) => {
                         #[cfg(feature = "reusable-containers")]
-                        if let Err(error) =
-                            crate::core::reuse::complete_startup(&client.config.docker_host(), &id)
-                        {
-                            log::error!("Failed to clear initialization state for {id}: {error}");
+                        if let Some(reuse) = reuse {
+                            if let Err(error) = reuse.clear_initialization(&id) {
+                                log::error!(
+                                    "Failed to clear initialization state for {id}: {error}"
+                                );
+                            }
                         }
                         #[cfg(feature = "watchdog")]
                         crate::watchdog::unregister(&id);
@@ -96,26 +116,6 @@ impl Drop for CreatedContainerGuard {
             }
         });
     }
-}
-#[cfg(feature = "reusable-containers")]
-static TESTCONTAINERS_SESSION_ID: std::sync::LazyLock<ferroid::id::ULID> =
-    std::sync::LazyLock::new(ferroid::id::ULID::now);
-
-#[doc(hidden)]
-/// A unique identifier for the currently "active" `testcontainers` "session".
-///
-/// This identifier is used to ensure that the current "session" does not confuse
-/// containers it creates with those created by previous runs of a test suite.
-///
-/// For reference: without a unique-per-session identifier, containers created by
-/// previous test sessions that were marked `reuse`, (or where the test suite was
-/// run with the `TESTCONTAINERS_COMMAND` environment variable set to `keep`), that
-/// *haven't* been manually cleaned up could be incorrectly returned from methods
-/// like [`Client::get_container`](Client::get_container),
-/// as the container name, labels, and network would all still match.
-#[cfg(feature = "reusable-containers")]
-pub(crate) fn session_id() -> &'static ferroid::id::ULID {
-    &TESTCONTAINERS_SESSION_ID
 }
 
 #[async_trait]
@@ -158,13 +158,13 @@ where
             .map_err(ClientError::from)?;
 
         #[cfg(all(feature = "reusable-containers", feature = "host-port-exposure"))]
-        if container_req.reuse() != crate::ReuseDirective::Never
+        if container_req.reuse() != ReuseDirective::Never
             && container_req
                 .host_port_exposures
                 .as_ref()
                 .is_some_and(|ports| !ports.is_empty())
         {
-            return Err(crate::core::ReuseError::UnsupportedHostExposure.into());
+            return Err(ReuseError::UnsupportedHostExposure.into());
         }
 
         #[cfg(feature = "host-port-exposure")]
@@ -183,23 +183,10 @@ where
                 .labels()
                 .iter()
                 .map(|(key, value)| (key.into(), value.into()))
-                .chain([
-                    (
-                        "org.testcontainers.managed-by".into(),
-                        "testcontainers".into(),
-                    ),
-                    #[cfg(feature = "reusable-containers")]
-                    {
-                        if container_req.reuse() != crate::ReuseDirective::CurrentSession {
-                            Default::default()
-                        } else {
-                            (
-                                "org.testcontainers.session-id".to_string(),
-                                session_id().to_string(),
-                            )
-                        }
-                    },
-                ])
+                .chain([(
+                    "org.testcontainers.managed-by".into(),
+                    "testcontainers".into(),
+                )])
                 .filter(|(_, value): &(_, String)| !value.is_empty()),
         );
 
@@ -381,164 +368,22 @@ where
         }
 
         #[cfg(feature = "reusable-containers")]
-        let mut copy_snapshots = Vec::new();
+        let mut reuse =
+            ReuseRequest::prepare(&client, &container_req, &mut config, &mut create_options)
+                .await?;
         #[cfg(feature = "reusable-containers")]
-        let _reuse_lock = if container_req.reuse() != crate::ReuseDirective::Never {
-            use bollard::models::ContainerStateStatusEnum;
-
-            use crate::core::{
-                containers::async_container::raw::RawContainer,
-                copy::CopySnapshot,
-                reuse::{self, ReuseIdentity, HASH_LABEL, SCHEMA_LABEL, SCHEMA_VERSION},
-                ReuseError,
-            };
-
-            // Materialize effective inputs before looking up an existing resource.
-            // The same snapshots are uploaded on a miss, so mutable sources cannot
-            // change between identity calculation and container initialization.
-            for source in container_req.copy_to_sources().collect::<Vec<_>>() {
-                copy_snapshots.push(
-                    CopySnapshot::capture(source)
-                        .await
-                        .map_err(ClientError::CopyToContainerError)?,
-                );
-            }
-            if let Some(env) = config.env.as_mut() {
-                let values: std::collections::BTreeMap<_, _> = env
-                    .iter()
-                    .filter_map(|entry| entry.split_once('='))
-                    .collect();
-                *env = values
-                    .into_iter()
-                    .map(|(key, value)| format!("{key}={value}"))
-                    .collect();
-            }
-            let digests: Vec<_> = copy_snapshots
-                .iter()
-                .map(|copy| copy.digest().to_owned())
-                .collect();
-            let identity = ReuseIdentity::new(
-                &config,
-                create_options.as_ref(),
-                container_req.networks(),
-                &digests,
-            )
-            .map_err(ReuseError::from)?;
-            let session = if container_req.reuse() == crate::ReuseDirective::CurrentSession {
-                Some(session_id().to_string())
-            } else {
-                None
-            };
-            let name = identity.container_name(
-                container_req.container_name().as_deref(),
-                session.as_deref(),
-            );
-            let timeout = container_req
-                .startup_timeout()
-                .unwrap_or(DEFAULT_STARTUP_TIMEOUT);
-            let lock =
-                tokio::time::timeout(timeout, reuse::lock(&client.config.docker_host(), &name))
-                    .await
-                    .map_err(|_| WaitContainerError::StartupTimeout)??;
-            let labels = config.labels.get_or_insert_with(HashMap::new);
-            match session.as_ref() {
-                Some(id) => {
-                    labels.insert("org.testcontainers.session-id".to_owned(), id.clone());
-                }
-                None => {
-                    labels.remove("org.testcontainers.session-id");
-                }
-            }
-            labels.insert(HASH_LABEL.to_owned(), identity.fingerprint().to_owned());
-            labels.insert(SCHEMA_LABEL.to_owned(), SCHEMA_VERSION.to_owned());
-            create_options
-                .get_or_insert_with(|| CreateContainerOptionsBuilder::new().build())
-                .name = Some(name.clone());
-
-            if let Some(existing) = client.get_container(&name).await? {
-                let actual = existing
-                    .config
-                    .as_ref()
-                    .and_then(|config| config.labels.as_ref());
-                let matches = actual.is_some_and(|labels| {
-                    labels.get(HASH_LABEL).map(String::as_str) == Some(identity.fingerprint())
-                        && labels.get(SCHEMA_LABEL).map(String::as_str) == Some(SCHEMA_VERSION)
-                        && labels
-                            .get("org.testcontainers.managed-by")
-                            .map(String::as_str)
-                            == Some("testcontainers")
-                        && labels.get("org.testcontainers.session-id") == session.as_ref()
-                });
-                let expected_name = format!("/{}", name.trim_start_matches('/'));
-                if !matches || existing.name.as_deref() != Some(expected_name.as_str()) {
-                    return Err(ReuseError::Conflict { name }.into());
-                }
-                let id = existing
-                    .id
-                    .ok_or_else(|| crate::core::error::ContainerMissingInfo::new(&name, "Id"))?;
-                reuse::ensure_initialized(&client.config.docker_host(), &id)?;
-                let status = existing
-                    .state
-                    .as_ref()
-                    .and_then(|state| state.status.as_ref());
-                let restart = match status {
-                    Some(ContainerStateStatusEnum::RUNNING) => false,
-                    Some(ContainerStateStatusEnum::EXITED) => true,
-                    _ => {
-                        return Err(ReuseError::InvalidState {
-                            id,
-                            state: status
-                                .map(ToString::to_string)
-                                .unwrap_or_else(|| "unknown".to_owned()),
-                        }
-                        .into())
-                    }
-                };
-                container_req.networks.verify_reuse(&client, &id).await?;
-                let network = container_req.networks.resolve(&client).await?;
-                // Borrowers do not own rollback. In particular, a failed wait
-                // must not remove a resource still in use by another caller.
-                return tokio::time::timeout(timeout, async {
-                    if restart {
-                        reuse::mark_initializing(&client.config.docker_host(), &id)?;
-                        client.start_container(&id).await?;
-                    }
-                    let inspected = client.inspect(&id).await?;
-                    let mut raw = RawContainer::new(id.clone(), client.clone());
-                    raw.set_readiness_since(inspected.state.and_then(|state| state.started_at));
-                    if restart {
-                        let state = ContainerState::from_raw(&raw).await?;
-                        for cmd in container_req.image().exec_before_ready(state)? {
-                            raw.exec(cmd).await?;
-                        }
-                    }
-                    raw.block_until_ready(container_req.ready_conditions())
-                        .await?;
-                    if restart {
-                        let state = ContainerState::from_raw(&raw).await?;
-                        for cmd in container_req.image().exec_after_start_async(state).await? {
-                            raw.exec(cmd).await?;
-                        }
-                    }
-                    if restart {
-                        reuse::complete_startup(&client.config.docker_host(), &id)?;
-                    }
-                    Ok(ContainerAsync::construct(
-                        id,
+        if let Some(reuse) = &reuse {
+            if let Some(existing) = reuse.find(&client).await? {
+                return existing
+                    .acquire(
                         client,
                         container_req,
-                        network,
                         #[cfg(feature = "host-port-exposure")]
                         host_port_exposure,
-                    ))
-                })
-                .await
-                .map_err(|_| WaitContainerError::StartupTimeout)?;
+                    )
+                    .await;
             }
-            Some(lock)
-        } else {
-            None
-        };
+        }
 
         let network = container_req.networks.resolve(&client).await?;
 
@@ -548,11 +393,10 @@ where
             .await;
         let container_id = match create_result {
             Ok(id) => Ok(id),
-            Err(ClientError::CreateContainer(
-                bollard::errors::Error::DockerResponseServerError {
-                    status_code: 404, ..
-                },
-            )) => {
+            Err(ClientError::CreateContainer(BollardError::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })) => {
                 client
                     .pull_image(
                         &container_req.descriptor(),
@@ -565,11 +409,16 @@ where
         }?;
 
         // removes the container again if starting it fails or times out
-        let mut guard =
-            CreatedContainerGuard::new(container_id.clone(), client.clone(), network.clone());
+        let mut guard = CreatedContainerGuard::new(
+            container_id.clone(),
+            client.clone(),
+            network.clone(),
+            #[cfg(feature = "reusable-containers")]
+            reuse.as_ref().map(|reuse| reuse.coordinator().clone()),
+        );
         #[cfg(feature = "reusable-containers")]
-        if container_req.reuse() != crate::ReuseDirective::Never {
-            crate::core::reuse::mark_initializing(&client.config.docker_host(), &container_id)?;
+        if let Some(reuse) = &reuse {
+            reuse.coordinator().begin_initialization(&container_id)?;
         }
         container_req
             .networks
@@ -577,10 +426,8 @@ where
             .await?;
 
         #[cfg(feature = "reusable-containers")]
-        if container_req.reuse() != crate::ReuseDirective::Never {
-            for copy in copy_snapshots {
-                client.copy_snapshot(&container_id, copy).await?;
-            }
+        if let Some(reuse) = &mut reuse {
+            reuse.upload_copies(&client, &container_id).await?;
         } else {
             for source in container_req.copy_to_sources().collect::<Vec<_>>() {
                 client.copy_to_container(&container_id, source).await?;
@@ -592,7 +439,7 @@ where
         }
 
         #[cfg(feature = "watchdog")]
-        if client.config.command() == crate::core::env::Command::Remove {
+        if client.config.command() == env::Command::Remove {
             crate::watchdog::register(&client, container_id.clone());
         }
 
@@ -601,10 +448,7 @@ where
             .unwrap_or(DEFAULT_STARTUP_TIMEOUT);
 
         #[cfg(feature = "reusable-containers")]
-        let cleanup_until_ready = matches!(
-            container_req.reuse(),
-            crate::ReuseDirective::Always | crate::ReuseDirective::CurrentSession
-        );
+        let cleanup_until_ready = reuse.is_some();
         #[cfg(not(feature = "reusable-containers"))]
         let cleanup_until_ready = false;
 
@@ -631,8 +475,8 @@ where
                 container.exec(cmd).await?;
             }
             #[cfg(feature = "reusable-containers")]
-            if cleanup_until_ready {
-                crate::core::reuse::complete_startup(&client.config.docker_host(), container.id())?;
+            if let Some(reuse) = &reuse {
+                reuse.coordinator().clear_initialization(container.id())?;
             }
             guard.disarm();
 
@@ -695,6 +539,8 @@ impl From<CgroupnsMode> for HostConfigCgroupnsModeEnum {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "reusable-containers")]
+    use crate::{core::reuse::session_id, ReuseDirective};
     use crate::{
         core::{BuildImageOptions, IntoContainerPort, WaitFor},
         images::generic::GenericImage,
@@ -739,7 +585,7 @@ mod tests {
             }
             #[cfg(feature = "reusable-containers")]
             {
-                image.with_reuse(crate::ReuseDirective::CurrentSession)
+                image.with_reuse(ReuseDirective::CurrentSession)
             }
         }
         .start()
@@ -776,13 +622,19 @@ mod tests {
         )]);
         #[cfg(feature = "reusable-containers")]
         {
-            use crate::core::reuse::{HASH_LABEL, SCHEMA_LABEL, SCHEMA_VERSION};
-
-            let fingerprint = container_labels.get(HASH_LABEL).expect("reuse fingerprint");
+            let fingerprint = container_labels
+                .get("org.testcontainers.reuse.hash")
+                .expect("reuse fingerprint");
             assert_eq!(fingerprint.len(), 64);
             assert!(fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()));
-            labels.insert(HASH_LABEL.to_owned(), fingerprint.clone());
-            labels.insert(SCHEMA_LABEL.to_owned(), SCHEMA_VERSION.to_owned());
+            labels.insert(
+                "org.testcontainers.reuse.hash".to_owned(),
+                fingerprint.clone(),
+            );
+            labels.insert(
+                "org.testcontainers.reuse.version".to_owned(),
+                "1".to_owned(),
+            );
         }
 
         assert_eq!(labels, container_labels);
@@ -1401,7 +1253,7 @@ mod tests {
             .with_label("test-name", &test_name)
             .with_startup_timeout(Duration::from_secs(3));
         #[cfg(feature = "reusable-containers")]
-        let request = request.with_reuse(crate::ReuseDirective::CurrentSession);
+        let request = request.with_reuse(ReuseDirective::CurrentSession);
         let result = request.start().await;
 
         // remove what was left behind first, so that a failing test does not leak it
@@ -1473,7 +1325,7 @@ mod tests {
         let request = PendingSetup(entered.clone())
             .with_label("test-name", &label)
             .with_network(label.clone())
-            .with_reuse(crate::ReuseDirective::CurrentSession)
+            .with_reuse(ReuseDirective::CurrentSession)
             .pull_image()
             .await?;
 

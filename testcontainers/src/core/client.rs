@@ -9,7 +9,7 @@ use std::{
 
 use bollard::{
     auth::DockerCredentials,
-    body_full,
+    body_full, body_try_stream,
     container::LogOutput,
     errors::Error as BollardError,
     exec::{CreateExecOptions, StartExecOptions, StartExecResults},
@@ -30,11 +30,13 @@ use bollard::{
 use ferroid::{base32::Base32Ext, id::ULID};
 use futures::{StreamExt, TryStreamExt};
 use tar::{Archive as TarArchive, EntryType};
+#[cfg(feature = "reusable-containers")]
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf, Take},
     sync::{Mutex, OnceCell},
 };
-use tokio_util::io::{StreamReader, SyncIoBridge};
+use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
 use url::Url;
 
 use crate::core::{
@@ -188,15 +190,9 @@ impl Client {
         self.logs_stream(id, None, follow)
     }
 
-    /// Only records from the current Docker start may satisfy reused readiness.
+    /// Follow stdout/stderr records at or after a Docker RFC 3339 timestamp.
     #[cfg(feature = "reusable-containers")]
-    pub(crate) fn readiness_logs_since(
-        &self,
-        id: &str,
-        source: LogSource,
-        since: &str,
-    ) -> RawLogStream {
-        use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+    pub(crate) fn logs_since(&self, id: &str, source: LogSource, since: &str) -> RawLogStream {
         let cutoff = OffsetDateTime::parse(since, &Rfc3339)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
         let cutoff = match cutoff {
@@ -487,29 +483,20 @@ impl Client {
     ) -> Result<(), ClientError> {
         let container_id: String = container_id.into();
 
-        let options = UploadToContainerOptionsBuilder::new()
-            .path("/")
-            .no_overwrite_dir_non_dir("false")
-            .build();
-
-        let tar = copy_to_container
+        let archive = copy_to_container
             .tar()
             .await
             .map_err(ClientError::CopyToContainerError)?;
-
-        self.bollard
-            .upload_to_container(&container_id, Some(options), body_full(tar))
+        self.upload_archive(&container_id, io::Cursor::new(archive))
             .await
-            .map_err(ClientError::UploadToContainerError)
     }
 
-    #[cfg(feature = "reusable-containers")]
-    pub(crate) async fn copy_snapshot(
+    /// Extract a tar payload into a container, independently of how it was built.
+    pub(crate) async fn upload_archive(
         &self,
         id: &str,
-        copy: crate::core::copy::CopySnapshot,
+        archive: impl AsyncRead + Send + 'static,
     ) -> Result<(), ClientError> {
-        let file = copy.into_file();
         let options = UploadToContainerOptionsBuilder::new()
             .path("/")
             .no_overwrite_dir_non_dir("false")
@@ -518,7 +505,7 @@ impl Client {
             .upload_to_container(
                 id,
                 Some(options),
-                bollard::body_try_stream(tokio_util::io::ReaderStream::new(file)),
+                body_try_stream(ReaderStream::new(archive)),
             )
             .await
             .map_err(ClientError::UploadToContainerError)
@@ -973,9 +960,9 @@ impl Client {
         Some(bollard_credentials)
     }
 
-    /// Inspect an exact Docker name, never a substring match from the list API.
+    /// Inspect a name or ID, returning `None` when Docker reports it does not exist.
     #[cfg(feature = "reusable-containers")]
-    pub(crate) async fn get_container(
+    pub(crate) async fn inspect_optional(
         &self,
         name: &str,
     ) -> Result<Option<ContainerInspectResponse>, ClientError> {
@@ -1097,7 +1084,7 @@ mod tests {
 
     #[cfg(feature = "reusable-containers")]
     #[tokio::test]
-    async fn test_get_container_inspects_current_state() -> anyhow::Result<()> {
+    async fn inspect_optional_returns_current_state() -> anyhow::Result<()> {
         use tokio::{
             io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
             net::TcpListener,
@@ -1151,7 +1138,7 @@ mod tests {
             };
 
             let container = client
-                .get_container("reusable")
+                .inspect_optional("reusable")
                 .await?
                 .expect("container is found");
             assert_eq!(container.id.as_deref(), Some("reusable"));
