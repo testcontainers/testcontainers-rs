@@ -14,7 +14,6 @@ use crate::{
     core::{
         async_drop,
         client::{Client, ClientError},
-        copy::CopyToContainer,
         env,
         error::{Result, WaitContainerError},
         mounts::{AccessMode, Mount, MountType},
@@ -147,6 +146,16 @@ where
             .validate()
             .map_err(ClientError::from)?;
 
+        #[cfg(all(feature = "reusable-containers", feature = "host-port-exposure"))]
+        if container_req.reuse() != crate::ReuseDirective::Never
+            && container_req
+                .host_port_exposures
+                .as_ref()
+                .is_some_and(|ports| !ports.is_empty())
+        {
+            return Err(crate::core::ReuseError::UnsupportedHostExposure.into());
+        }
+
         #[cfg(feature = "host-port-exposure")]
         let host_port_exposure = HostPortExposure::setup(&mut container_req).await?;
 
@@ -183,63 +192,6 @@ where
                 .filter(|(_, value): &(_, String)| !value.is_empty()),
         );
 
-        #[cfg(feature = "reusable-containers")]
-        {
-            use crate::{
-                core::env::ConfigurationError,
-                ReuseDirective::{Always, CurrentSession},
-                TestcontainersError,
-            };
-
-            if matches!(container_req.reuse(), Always | CurrentSession) {
-                if labels.is_empty() && container_req.container_name().is_none() {
-                    return Err(TestcontainersError::Client(ClientError::Configuration(
-                        ConfigurationError::MissingContainerNameAndLabels,
-                    )));
-                }
-
-                // The `org.testcontainers` standard label identifies containers
-                // for ecosystem tooling, but reusable containers created before
-                // it was added don't carry it. Exclude it from the lookup filter
-                // so they stay findable; it is still stamped on created
-                // containers via `labels` below.
-                let lookup_labels: HashMap<String, String> = labels
-                    .iter()
-                    .filter(|(key, _)| key.as_str() != "org.testcontainers")
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect();
-
-                if let Some(container_info) = client
-                    .get_container(
-                        container_req.container_name().as_deref(),
-                        container_req.network(),
-                        &lookup_labels,
-                    )
-                    .await?
-                {
-                    container_req
-                        .networks
-                        .verify_reuse(&client, &container_info.id)
-                        .await?;
-                    // Check if container is running, and start it if not
-                    if !container_info.is_running {
-                        client.start_container(&container_info.id).await?;
-                    }
-
-                    let network = container_req.networks.resolve(&client).await?;
-
-                    return Ok(ContainerAsync::construct(
-                        container_info.id,
-                        client,
-                        container_req,
-                        network,
-                        #[cfg(feature = "host-port-exposure")]
-                        host_port_exposure,
-                    ));
-                }
-            }
-        }
-
         let mut config = ContainerCreateBody {
             image: Some(container_req.descriptor()),
             labels: Some(labels),
@@ -272,7 +224,6 @@ where
             });
         }
 
-        let network = container_req.networks.resolve(&client).await?;
         container_req.networks.configure_network_mode(&mut config);
 
         let mut options_builder: Option<CreateContainerOptionsBuilder> = None;
@@ -418,6 +369,163 @@ where
             config.cmd = Some(cmd);
         }
 
+        #[cfg(feature = "reusable-containers")]
+        let mut prepared_copies = Vec::new();
+        #[cfg(feature = "reusable-containers")]
+        let _reuse_lock = if container_req.reuse() != crate::ReuseDirective::Never {
+            use bollard::models::ContainerStateStatusEnum;
+
+            use crate::core::{
+                containers::async_container::raw::RawContainer,
+                copy::PreparedCopy,
+                reuse::{self, ReuseIdentity, HASH_LABEL, SCHEMA_LABEL, SCHEMA_VERSION},
+                ReuseError,
+            };
+
+            // Materialize effective inputs before looking up an existing resource.
+            // The same snapshots are uploaded on a miss, so mutable sources cannot
+            // change between identity calculation and container initialization.
+            for source in container_req.copy_to_sources().collect::<Vec<_>>() {
+                prepared_copies.push(
+                    PreparedCopy::new(source)
+                        .await
+                        .map_err(ClientError::CopyToContainerError)?,
+                );
+            }
+            if let Some(env) = config.env.as_mut() {
+                let values: std::collections::BTreeMap<_, _> = env
+                    .iter()
+                    .filter_map(|entry| entry.split_once('='))
+                    .collect();
+                *env = values
+                    .into_iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect();
+            }
+            let digests: Vec<_> = prepared_copies
+                .iter()
+                .map(|copy| copy.digest().to_owned())
+                .collect();
+            let identity = ReuseIdentity::new(
+                &config,
+                create_options.as_ref(),
+                container_req.networks(),
+                &digests,
+            )
+            .map_err(ReuseError::from)?;
+            let session = if container_req.reuse() == crate::ReuseDirective::CurrentSession {
+                Some(session_id().to_string())
+            } else {
+                None
+            };
+            let name = identity.container_name(
+                container_req.container_name().as_deref(),
+                session.as_deref(),
+            );
+            let timeout = container_req
+                .startup_timeout()
+                .unwrap_or(DEFAULT_STARTUP_TIMEOUT);
+            let lock =
+                tokio::time::timeout(timeout, reuse::lock(&client.config.docker_host(), &name))
+                    .await
+                    .map_err(|_| WaitContainerError::StartupTimeout)??;
+            let labels = config.labels.get_or_insert_with(HashMap::new);
+            match session.as_ref() {
+                Some(id) => {
+                    labels.insert("org.testcontainers.session-id".to_owned(), id.clone());
+                }
+                None => {
+                    labels.remove("org.testcontainers.session-id");
+                }
+            }
+            labels.insert(HASH_LABEL.to_owned(), identity.fingerprint().to_owned());
+            labels.insert(SCHEMA_LABEL.to_owned(), SCHEMA_VERSION.to_owned());
+            create_options
+                .get_or_insert_with(|| CreateContainerOptionsBuilder::new().build())
+                .name = Some(name.clone());
+
+            if let Some(existing) = client.get_container(&name).await? {
+                let actual = existing
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.labels.as_ref());
+                let matches = actual.is_some_and(|labels| {
+                    labels.get(HASH_LABEL).map(String::as_str) == Some(identity.fingerprint())
+                        && labels.get(SCHEMA_LABEL).map(String::as_str) == Some(SCHEMA_VERSION)
+                        && labels
+                            .get("org.testcontainers.managed-by")
+                            .map(String::as_str)
+                            == Some("testcontainers")
+                        && labels.get("org.testcontainers.session-id") == session.as_ref()
+                });
+                let expected_name = format!("/{}", name.trim_start_matches('/'));
+                if !matches || existing.name.as_deref() != Some(expected_name.as_str()) {
+                    return Err(ReuseError::Conflict { name }.into());
+                }
+                let id = existing
+                    .id
+                    .ok_or_else(|| crate::core::error::ContainerMissingInfo::new(&name, "Id"))?;
+                let status = existing
+                    .state
+                    .as_ref()
+                    .and_then(|state| state.status.as_ref());
+                let restart = match status {
+                    Some(ContainerStateStatusEnum::RUNNING) => false,
+                    Some(ContainerStateStatusEnum::EXITED) => true,
+                    _ => {
+                        return Err(ReuseError::InvalidState {
+                            id,
+                            state: status
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| "unknown".to_owned()),
+                        }
+                        .into())
+                    }
+                };
+                container_req.networks.verify_reuse(&client, &id).await?;
+                let network = container_req.networks.resolve(&client).await?;
+                // Borrowers do not own rollback. In particular, a failed wait
+                // must not remove a resource still in use by another caller.
+                return tokio::time::timeout(timeout, async {
+                    if restart {
+                        client.start_container(&id).await?;
+                    }
+                    let inspected = client.inspect(&id).await?;
+                    let mut raw = RawContainer::new(id.clone(), client.clone());
+                    raw.set_readiness_since(inspected.state.and_then(|state| state.started_at));
+                    if restart {
+                        let state = ContainerState::from_raw(&raw).await?;
+                        for cmd in container_req.image().exec_before_ready(state)? {
+                            raw.exec(cmd).await?;
+                        }
+                    }
+                    raw.block_until_ready(container_req.ready_conditions())
+                        .await?;
+                    if restart {
+                        let state = ContainerState::from_raw(&raw).await?;
+                        for cmd in container_req.image().exec_after_start_async(state).await? {
+                            raw.exec(cmd).await?;
+                        }
+                    }
+                    Ok(ContainerAsync::construct(
+                        id,
+                        client,
+                        container_req,
+                        network,
+                        #[cfg(feature = "host-port-exposure")]
+                        host_port_exposure,
+                    ))
+                })
+                .await
+                .map_err(|_| WaitContainerError::StartupTimeout)?;
+            }
+            Some(lock)
+        } else {
+            None
+        };
+
+        let network = container_req.networks.resolve(&client).await?;
+
         // create the container with options
         let create_result = client
             .create_container(create_options.clone(), config.clone())
@@ -448,12 +556,19 @@ where
             .connect_remaining(&client, &container_id, primary_network.as_deref())
             .await?;
 
-        let copy_to_sources: Vec<&CopyToContainer> = container_req.copy_to_sources().collect();
-
-        for copy_to_source in copy_to_sources {
-            client
-                .copy_to_container(&container_id, copy_to_source)
-                .await?;
+        #[cfg(feature = "reusable-containers")]
+        if container_req.reuse() != crate::ReuseDirective::Never {
+            for copy in &prepared_copies {
+                client.copy_prepared(&container_id, copy).await?;
+            }
+        } else {
+            for source in container_req.copy_to_sources().collect::<Vec<_>>() {
+                client.copy_to_container(&container_id, source).await?;
+            }
+        }
+        #[cfg(not(feature = "reusable-containers"))]
+        for source in container_req.copy_to_sources().collect::<Vec<_>>() {
+            client.copy_to_container(&container_id, source).await?;
         }
 
         #[cfg(feature = "watchdog")]

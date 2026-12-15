@@ -148,14 +148,6 @@ pub enum ClientError {
     CopyFromContainerError(CopyFromContainerError),
 }
 
-/// Information about a container returned from lookup operations.
-#[cfg(feature = "reusable-containers")]
-#[derive(Debug, Clone)]
-pub(crate) struct ContainerInfo {
-    pub id: String,
-    pub is_running: bool,
-}
-
 /// The internal client.
 pub(crate) struct Client {
     pub(crate) config: env::Config,
@@ -194,6 +186,44 @@ impl Client {
 
     pub(crate) fn logs(&self, id: &str, follow: bool) -> LogStream {
         self.logs_stream(id, None, follow)
+    }
+
+    /// Only records from the current Docker start may satisfy reused readiness.
+    #[cfg(feature = "reusable-containers")]
+    pub(crate) fn readiness_logs_since(
+        &self,
+        id: &str,
+        source: LogSource,
+        since: &str,
+    ) -> RawLogStream {
+        use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+        let cutoff = OffsetDateTime::parse(since, &Rfc3339)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+        let cutoff = match cutoff {
+            Ok(cutoff) => cutoff,
+            Err(error) => return futures::stream::once(async { Err(error) }).boxed(),
+        };
+        let options = LogsOptionsBuilder::new()
+            .follow(true)
+            .stdout(source.includes_stdout())
+            .stderr(source.includes_stderr())
+            .timestamps(true)
+            .since(i32::try_from(cutoff.unix_timestamp()).unwrap_or(0))
+            .tail("all")
+            .build();
+        LogStream::from(self.bollard.logs(id, Some(options)))
+            .into_both_std()
+            .try_filter_map(move |bytes| async move {
+                let prefix = bytes.iter().position(|byte| *byte == b' ').ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing Docker log timestamp")
+                })?;
+                let text = std::str::from_utf8(&bytes[..prefix])
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let timestamp = OffsetDateTime::parse(text, &Rfc3339)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                Ok((timestamp >= cutoff).then(|| bytes.slice(prefix + 1..)))
+            })
+            .boxed()
     }
 
     pub(crate) async fn ports(&self, id: &str) -> Result<Ports, ClientError> {
@@ -469,6 +499,30 @@ impl Client {
 
         self.bollard
             .upload_to_container(&container_id, Some(options), body_full(tar))
+            .await
+            .map_err(ClientError::UploadToContainerError)
+    }
+
+    #[cfg(feature = "reusable-containers")]
+    pub(crate) async fn copy_prepared(
+        &self,
+        id: &str,
+        copy: &crate::core::copy::PreparedCopy,
+    ) -> Result<(), ClientError> {
+        let file = copy
+            .open()
+            .await
+            .map_err(ClientError::CopyToContainerError)?;
+        let options = UploadToContainerOptionsBuilder::new()
+            .path("/")
+            .no_overwrite_dir_non_dir("false")
+            .build();
+        self.bollard
+            .upload_to_container(
+                id,
+                Some(options),
+                bollard::body_try_stream(tokio_util::io::ReaderStream::new(file)),
+            )
             .await
             .map_err(ClientError::UploadToContainerError)
     }
@@ -922,64 +976,20 @@ impl Client {
         Some(bollard_credentials)
     }
 
-    /// Get information about the first container whose `name`, `network`,
-    /// and `labels` match the supplied values, regardless of status.
+    /// Inspect an exact Docker name, never a substring match from the list API.
     #[cfg(feature = "reusable-containers")]
     pub(crate) async fn get_container(
         &self,
-        name: Option<&str>,
-        network: Option<&str>,
-        labels: &HashMap<String, String>,
-    ) -> Result<Option<ContainerInfo>, ClientError> {
-        let filters = [
-            name.map(|value| ("name".to_string(), vec![value.to_string()])),
-            network.map(|value| ("network".to_string(), vec![value.to_string()])),
-            Some((
-                "label".to_string(),
-                labels
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}"))
-                    .collect(),
-            )),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<HashMap<_, _>>();
-
-        let options = ListContainersOptionsBuilder::new()
-            .all(true)
-            .size(false)
-            .filters(&filters)
-            .build();
-
-        let containers = self
-            .bollard
-            .list_containers(Some(options))
-            .await
-            .map_err(ClientError::ListContainers)?;
-
-        if containers.len() > 1 {
-            log::warn!(
-                "Found {} containers matching filters: {:?}",
-                containers.len(),
-                filters
-            );
+        name: &str,
+    ) -> Result<Option<ContainerInspectResponse>, ClientError> {
+        match self.inspect(name).await {
+            Ok(container) => Ok(Some(container)),
+            Err(ClientError::InspectContainer(BollardError::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })) => Ok(None),
+            Err(error) => Err(error),
         }
-
-        let Some(id) = containers
-            .into_iter()
-            // Use `max_by_key()` instead of `next()` to ensure we're
-            // returning the id of most recently created container.
-            .max_by_key(|container| container.created.unwrap_or(i64::MIN))
-            .and_then(|container| container.id)
-        else {
-            return Ok(None);
-        };
-
-        // Docker's list snapshot can still say "running" after stop has completed.
-        // Inspect the selected container so reuse does not skip its restart.
-        let is_running = self.container_is_running(&id).await?;
-        Ok(Some(ContainerInfo { id, is_running }))
     }
 }
 
@@ -1097,20 +1107,14 @@ mod tests {
         };
 
         // Docker's container list can lag behind inspect after a state change.
-        for (listed_state, running) in [("running", false), ("exited", true)] {
+        for running in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let address = listener.local_addr()?;
             let server = tokio::spawn(async move {
-                let responses = [
-                    (
-                        "/containers/json",
-                        format!(r#"[{{"Id":"reusable","State":"{listed_state}"}}]"#),
-                    ),
-                    (
-                        "/containers/reusable/json",
-                        format!(r#"{{"State":{{"Running":{running}}}}}"#),
-                    ),
-                ];
+                let responses = [(
+                    "/containers/reusable/json",
+                    format!(r#"{{"Id":"reusable","State":{{"Running":{running}}}}}"#),
+                )];
                 for (path, body) in responses {
                     let (stream, _) = listener.accept().await?;
                     let mut stream = BufReader::new(stream);
@@ -1150,11 +1154,11 @@ mod tests {
             };
 
             let container = client
-                .get_container(Some("reusable"), None, &HashMap::new())
+                .get_container("reusable")
                 .await?
                 .expect("container is found");
-            assert_eq!(container.id, "reusable");
-            assert_eq!(container.is_running, running);
+            assert_eq!(container.id.as_deref(), Some("reusable"));
+            assert_eq!(container.state.and_then(|s| s.running), Some(running));
             tokio::time::timeout(std::time::Duration::from_secs(5), server).await???;
         }
         Ok(())

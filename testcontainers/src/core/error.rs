@@ -11,6 +11,9 @@ pub enum TestcontainersError {
     /// Represents an error that occurred in the client of Docker API.
     #[error(transparent)]
     Client(#[from] ClientError),
+    #[cfg(feature = "reusable-containers")]
+    #[error(transparent)]
+    Reuse(#[from] crate::core::ReuseError),
     #[error("container is not ready: {0}")]
     WaitContainer(#[from] WaitContainerError),
     /// Represents an error when a container does not expose a specified port

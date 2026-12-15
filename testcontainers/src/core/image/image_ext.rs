@@ -16,11 +16,21 @@ use crate::{
 };
 
 #[cfg(feature = "reusable-containers")]
+/// Selects whether a matching container may be acquired instead of creating one.
+///
+/// Reuse compares the effective creation configuration and copied inputs.
+/// Reusable handles keep their container when dropped; an explicit `rm()` still
+/// removes it. This experimental feature does not arrange normal process-exit cleanup.
 #[derive(Eq, Copy, Clone, Debug, Default, PartialEq)]
 pub enum ReuseDirective {
+    /// Always creates a new container with the normal cleanup lifecycle.
     #[default]
     Never,
+    /// Reuses matching containers, including ones created by earlier processes.
     Always,
+    /// Reuses matching containers only within this process.
+    ///
+    /// Separate test binaries or test-runner processes have separate sessions.
     CurrentSession,
 }
 
@@ -268,6 +278,17 @@ pub trait ImageExt<I: Image> {
     /// Flag the container as being exempt from the default `testcontainers` remove-on-drop lifecycle,
     /// indicating that the container should be kept running, and that executions with the same configuration
     /// reuse it instead of starting a "fresh" container instance.
+    ///
+    /// Matching includes the effective Docker configuration, requested networks
+    /// and copied contents. Explicit names require the same fingerprint and scope;
+    /// conflicting or older unverified containers are left untouched and return
+    /// an error. Initialization is serialized within this process, including
+    /// readiness and startup hooks, but not across separate processes.
+    ///
+    /// Hooks are not fingerprinted. Change a user label to version custom
+    /// initialization that otherwise leaves the creation configuration unchanged.
+    /// A moving image tag does not invalidate an existing reusable container.
+    /// Host port exposure cannot be combined with reuse.
     ///
     /// **NOTE:** Reusable Containers is an experimental feature, and its behavior is therefore subject
     /// to change. Containers marked as `reuse` **_will not_** be stopped or cleaned up when their associated

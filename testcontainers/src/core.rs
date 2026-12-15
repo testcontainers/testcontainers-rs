@@ -1,5 +1,7 @@
 #[cfg(feature = "reusable-containers")]
 pub use self::image::ReuseDirective;
+#[cfg(feature = "reusable-containers")]
+pub use self::reuse::ReuseError;
 pub use self::{
     build::{
         build_context::BuildContextBuilder, build_options::BuildImageOptions,
@@ -37,4 +39,6 @@ pub mod logs;
 pub(crate) mod mounts;
 pub(crate) mod network;
 pub mod ports;
+#[cfg(feature = "reusable-containers")]
+pub(crate) mod reuse;
 pub mod wait;

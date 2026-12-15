@@ -86,13 +86,15 @@ and container-sharing modes still apply.
 
 ### Reusable containers
 
-Reuse searches by the existing identity and first requested network. Before
-restarting or returning a matched container, the library checks that it is on
+The reuse fingerprint includes all requested networks and aliases. Before
+restarting or returning a matched container, the library also checks that it is on
 every requested named network and has every explicitly requested alias. Extra
 networks and aliases are allowed. Missing networks or aliases produce
 `ClientError::NetworkReuse`; the library neither reconnects nor replaces the
 existing container. Remove it or choose a different reuse identity to change
 these settings. No network resources are created for a rejected reuse request.
+See [reusable containers](reusable_containers.md) for the complete matching and
+startup behavior.
 
 See the [release migration guide](../migration/0.28-to-0.29.md#network-attachments)
 for signature changes and generic wrappers.
