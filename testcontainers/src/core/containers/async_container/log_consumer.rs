@@ -1,38 +1,23 @@
-use std::{
-    io,
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
-use tokio::{runtime::Runtime, task::JoinHandle};
+use tokio::{runtime::Handle, task::JoinHandle};
 use tokio_stream::StreamExt;
 
 use crate::core::{client::Client, logs::consumer::LogConsumer};
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-static LOG_RUNTIME: OnceLock<Result<Runtime, io::Error>> = OnceLock::new();
-
-/// Runs independently of the caller's runtime, which can be blocked by Drop.
+/// Owns the log follower and bounds how long cleanup waits for its consumers.
 pub(super) struct LogConsumerTask {
     handle: JoinHandle<()>,
 }
 
 impl LogConsumerTask {
     pub(super) fn start(
+        runtime: &Handle,
         client: Arc<Client>,
         id: String,
         consumers: Vec<Box<dyn LogConsumer>>,
-    ) -> Result<Self, io::Error> {
-        let runtime = LOG_RUNTIME.get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .thread_name("testcontainers-logs")
-                .enable_all()
-                .build()
-        });
-        let runtime = runtime
-            .as_ref()
-            .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
+    ) -> Self {
         let handle = runtime.spawn(async move {
             let mut logs = client.logs(&id, true);
             while let Some(result) = logs.next().await {
@@ -49,7 +34,7 @@ impl LogConsumerTask {
                 }
             }
         });
-        Ok(Self { handle })
+        Self { handle }
     }
 
     pub(super) async fn drain(mut self) {

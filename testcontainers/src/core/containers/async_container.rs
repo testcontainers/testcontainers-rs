@@ -99,14 +99,13 @@ where
         };
 
         if !log_consumers.is_empty() {
-            container.log_task = Some(
-                LogConsumerTask::start(
-                    container.docker_client().clone(),
-                    container.id().to_owned(),
-                    log_consumers,
-                )
-                .map_err(crate::TestcontainersError::other)?,
-            );
+            let runtime = async_drop::task_handle().map_err(crate::TestcontainersError::other)?;
+            container.log_task = Some(LogConsumerTask::start(
+                &runtime,
+                container.docker_client().clone(),
+                container.id().to_owned(),
+                log_consumers,
+            ));
         }
 
         Ok(container)

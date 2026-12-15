@@ -102,6 +102,39 @@ fn drop_drains_consumers_on_multi_thread() {
     });
 }
 
+#[test]
+fn consumer_can_drop_another_container() {
+    bounded_test(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let other = image().with_cmd(COMMAND).start().await?;
+                let other_id = other.id().to_owned();
+                let other = std::sync::Mutex::new(Some(other));
+                let container = image()
+                    .with_cmd(COMMAND)
+                    .with_log_consumer(move |_: &LogFrame| {
+                        let container = other.lock().unwrap().take();
+                        drop(container);
+                    })
+                    .start()
+                    .await?;
+                container.rm().await?;
+                let docker = testcontainers::core::client::docker_client_instance().await?;
+                let error = docker.inspect_container(&other_id, None).await.unwrap_err();
+                assert!(matches!(
+                    error,
+                    testcontainers::bollard::errors::Error::DockerResponseServerError {
+                        status_code: 404,
+                        ..
+                    }
+                ));
+                Ok(())
+            })
+    });
+}
+
 #[cfg(feature = "blocking")]
 #[test]
 fn blocking_drop_drains_consumers() {
