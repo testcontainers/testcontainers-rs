@@ -23,6 +23,10 @@ pub(crate) mod raw;
 /// go out of scope. However, async drop is not available in rust yet. This implementation
 /// is using block_on.
 ///
+/// On multi-thread Tokio runtimes, removal also waits up to five seconds for log
+/// consumers. On current-thread runtimes, Drop cancels pending log delivery;
+/// call [`rm`](Self::rm) explicitly to wait for it before removal.
+///
 /// ```rust,no_run
 /// use testcontainers::*;
 /// #[tokio::test]
@@ -66,7 +70,7 @@ where
             network,
             #[cfg(feature = "host-port-exposure")]
             host_port_exposure,
-        )?;
+        );
         let state = ContainerState::from_container(&container).await?;
         for cmd in container.image().exec_before_ready(state)? {
             container.exec(cmd).await?;
@@ -81,7 +85,7 @@ where
         mut container_req: ContainerRequest<I>,
         network: Vec<Arc<Network>>,
         #[cfg(feature = "host-port-exposure")] host_port_exposure: Option<HostPortExposure>,
-    ) -> Result<ContainerAsync<I>> {
+    ) -> ContainerAsync<I> {
         #[cfg(feature = "reusable-containers")]
         let reuse = container_req.reuse();
 
@@ -99,7 +103,7 @@ where
         };
 
         if !log_consumers.is_empty() {
-            let runtime = async_drop::task_handle().map_err(crate::TestcontainersError::other)?;
+            let runtime = tokio::runtime::Handle::current();
             container.log_task = Some(LogConsumerTask::start(
                 &runtime,
                 container.docker_client().clone(),
@@ -108,7 +112,7 @@ where
             ));
         }
 
-        Ok(container)
+        container
     }
 
     /// Returns a reference to the [`Image`] of this container.
@@ -306,7 +310,15 @@ where
         if !self.dropped {
             let id = self.id().to_string();
             let command = self.docker_client().config.command();
-            let cleanup = self.cleanup();
+            let mut cleanup = self.cleanup();
+            if tokio::runtime::Handle::current().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::CurrentThread
+            {
+                // Drop blocks the caller's only executor thread. Cancel its log
+                // task rather than waiting for work that cannot make progress.
+                // Explicit rm().await can drain logs on either runtime flavor.
+                cleanup.logs = None;
+            }
 
             let drop_task = async move {
                 log::trace!("Drop was called for container {id}, cleaning up");

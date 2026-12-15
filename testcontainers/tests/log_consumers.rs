@@ -82,12 +82,38 @@ fn explicit_removal_drains_consumers_on_current_thread() {
 }
 
 #[test]
-fn drop_drains_consumers_on_current_thread() {
+fn current_thread_drop_removes_container_with_pending_consumer() {
     bounded_test(|| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(drain_on_removal(false))
+            .block_on(async {
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let container = image()
+                    .with_cmd(COMMAND)
+                    .with_log_consumer(StalledConsumer(entered.clone()))
+                    .start()
+                    .await?;
+                tokio::time::timeout(Duration::from_secs(10), entered.notified()).await?;
+                let id = container.id().to_owned();
+                drop(container);
+                let docker = testcontainers::core::client::docker_client_instance().await?;
+                let error = docker.inspect_container(&id, None).await.unwrap_err();
+                assert!(matches!(
+                    error,
+                    testcontainers::bollard::errors::Error::DockerResponseServerError {
+                        status_code: 404,
+                        ..
+                    }
+                ));
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while Arc::strong_count(&entered) > 1 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await?;
+                Ok(())
+            })
     });
 }
 
@@ -105,7 +131,8 @@ fn drop_drains_consumers_on_multi_thread() {
 #[test]
 fn consumer_can_drop_another_container() {
     bounded_test(|| {
-        tokio::runtime::Builder::new_current_thread()
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()?
             .block_on(async {
