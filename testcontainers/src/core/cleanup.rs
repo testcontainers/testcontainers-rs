@@ -1,7 +1,6 @@
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
-};
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "reusable-containers")]
+use std::{collections::HashMap, sync::OnceLock};
 
 use bollard::errors::Error as BollardError;
 
@@ -78,78 +77,15 @@ impl CleanupPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ContainerKey {
-    docker_host: String,
-    id: String,
+pub(crate) struct ContainerKey {
+    pub(crate) docker_host: String,
+    pub(crate) id: String,
 }
 
-#[derive(Clone, Copy)]
-enum StartupState {
-    Starting,
-    Ready,
-}
-
-struct RegisteredContainer {
-    resource: Arc<ContainerResource>,
-    startup: StartupState,
-    networks: Vec<NetworkLease>,
-}
-
-/// Only metadata is protected here. No Docker I/O or resource destructors run
-/// while holding this lock. Interrupt selection and startup commit share it.
-#[derive(Default)]
-struct ContainerRegistry {
-    shutting_down: bool,
-    containers: HashMap<ContainerKey, RegisteredContainer>,
-}
-
-static CONTAINERS: OnceLock<Mutex<ContainerRegistry>> = OnceLock::new();
-
-impl ContainerRegistry {
-    fn lock() -> std::sync::MutexGuard<'static, Self> {
-        CONTAINERS
-            .get_or_init(Mutex::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn ensure_running(&self) -> Result<()> {
-        if self.shutting_down {
-            return Err(TestcontainersError::other(StartupInterrupted));
-        }
-        Ok(())
-    }
-
-    fn finish_startup(&mut self, resource: &ContainerResource) -> Result<()> {
-        self.ensure_running()?;
-        let entry = self
-            .containers
-            .get_mut(&resource.key)
-            .ok_or_else(|| TestcontainersError::other(StartupInterrupted))?;
-        if !std::ptr::eq(entry.resource.as_ref(), resource) {
-            return Err(TestcontainersError::other(StartupInterrupted));
-        }
-        entry.startup = StartupState::Ready;
-        Ok(())
-    }
-
-    #[cfg(feature = "watchdog")]
-    fn begin_shutdown(&mut self) -> Vec<Arc<ContainerResource>> {
-        self.shutting_down = true;
-        self.containers
-            .values()
-            .filter(|entry| match entry.startup {
-                StartupState::Starting => entry.resource.policy.remove_on_failed_start(),
-                StartupState::Ready => entry.resource.policy.remove_on_interrupt(),
-            })
-            .map(|entry| entry.resource.clone())
-            .collect()
-    }
-}
-
+#[cfg(feature = "reusable-containers")]
 #[derive(Debug, thiserror::Error)]
-#[error("container startup interrupted by process cleanup")]
-struct StartupInterrupted;
+#[error("container was removed while acquiring it for reuse")]
+struct ResourceRemoved;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RemovalError {
@@ -157,12 +93,6 @@ pub(crate) enum RemovalError {
     Docker(#[from] ClientError),
     #[error("container removal task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
-}
-
-#[derive(Clone, Copy)]
-enum RemovalState {
-    Pending,
-    Complete,
 }
 
 impl From<RemovalError> for TestcontainersError {
@@ -174,66 +104,84 @@ impl From<RemovalError> for TestcontainersError {
     }
 }
 
-/// A Docker resource outlives any particular user handle. The registry holds
-/// its network ownership until confirmed removal, including for reusable containers.
-/// This type has no I/O in Drop; snapshots and task cancellation can drop Arcs freely.
+/// The leases stay owned here until all network cleanup has succeeded.
+/// Container deletion is never repeated just to retry a failed network DELETE.
+#[derive(Clone, Copy)]
+pub(crate) enum RemovalMode {
+    Normal,
+    #[cfg(feature = "watchdog")]
+    Watchdog,
+}
+
+enum RemovalState {
+    Live(Vec<Arc<NetworkLease>>),
+    Networks(Vec<Arc<NetworkLease>>),
+    Complete,
+}
+
+/// Per-container ownership. In the default build no container registry exists.
+/// Optional reuse and watchdog indexes hold this same resource, not extra leases.
 pub(crate) struct ContainerResource {
     key: ContainerKey,
     client: Arc<Client>,
     policy: CleanupPolicy,
-    removal: tokio::sync::Mutex<RemovalState>,
+    state: Mutex<RemovalState>,
+    normal_removal: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(feature = "watchdog")]
+    active_removals: std::sync::atomic::AtomicUsize,
 }
 
+#[cfg(feature = "reusable-containers")]
+static REUSABLE: OnceLock<Mutex<HashMap<ContainerKey, Arc<ContainerResource>>>> = OnceLock::new();
+
 impl ContainerResource {
-    pub(crate) fn ensure_running() -> Result<()> {
-        ContainerRegistry::lock().ensure_running()
+    fn new(
+        id: String,
+        client: Arc<Client>,
+        policy: CleanupPolicy,
+        networks: Vec<Arc<NetworkLease>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            key: ContainerKey {
+                docker_host: client.endpoint().to_owned(),
+                id,
+            },
+            client,
+            policy,
+            state: Mutex::new(RemovalState::Live(networks)),
+            normal_removal: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(feature = "watchdog")]
+            active_removals: std::sync::atomic::AtomicUsize::new(0),
+        })
     }
 
     pub(crate) fn created(
         id: String,
         client: Arc<Client>,
         policy: CleanupPolicy,
-        networks: Vec<NetworkLease>,
+        networks: Vec<Arc<NetworkLease>>,
     ) -> Arc<Self> {
-        Self::register(id, client, policy, networks, StartupState::Starting)
+        let resource = Self::new(id, client, policy, networks);
+        #[cfg(feature = "reusable-containers")]
+        resource.retain_for_reuse();
+        #[cfg(feature = "watchdog")]
+        crate::watchdog::register(resource.clone(), false);
+        resource
     }
 
-    fn register(
-        id: String,
-        client: Arc<Client>,
-        policy: CleanupPolicy,
-        networks: Vec<NetworkLease>,
-        startup: StartupState,
-    ) -> Arc<Self> {
-        let key = ContainerKey {
-            docker_host: client.config.docker_host().into_owned(),
-            id,
-        };
-        let resource = Arc::new(Self {
-            key: key.clone(),
-            client,
-            policy,
-            removal: tokio::sync::Mutex::new(RemovalState::Pending),
-        });
-        // Initial creation returns a new Docker ID. Existing acquisitions are
-        // serialized by the reuse coordinator and first look up this same key.
-        let previous = ContainerRegistry::lock().containers.insert(
-            key,
-            RegisteredContainer {
-                resource: resource.clone(),
-                startup,
-                networks,
-            },
-        );
-        debug_assert!(
-            previous.is_none(),
-            "a Docker resource must be registered only once"
-        );
-        #[cfg(feature = "watchdog")]
-        if resource.policy.remove_on_failed_start() {
-            crate::watchdog::ensure_started();
+    #[cfg(feature = "reusable-containers")]
+    fn retain_for_reuse(self: &Arc<Self>) {
+        match self.policy {
+            CleanupPolicy::OnDrop => {}
+            CleanupPolicy::OnInterrupt | CleanupPolicy::Persistent | CleanupPolicy::Keep => {
+                let previous = REUSABLE
+                    .get_or_init(Mutex::default)
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(self.key.clone(), self.clone());
+                drop(previous);
+            }
         }
-        resource
     }
 
     #[cfg(feature = "reusable-containers")]
@@ -242,34 +190,50 @@ impl ContainerResource {
         client: &Arc<Client>,
         policy: CleanupPolicy,
         networks: &NetworkAttachments,
+        primary: Option<&str>,
     ) -> Result<Arc<Self>> {
         let key = ContainerKey {
-            docker_host: client.config.docker_host().into_owned(),
+            docker_host: client.endpoint().to_owned(),
             id: id.to_owned(),
         };
         {
-            let registry = ContainerRegistry::lock();
-            registry.ensure_running()?;
-            if let Some(entry) = registry.containers.get(&key) {
-                return Ok(entry.resource.clone());
+            let registry = REUSABLE
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(resource) = registry.get(&key) {
+                return Ok(resource.clone());
             }
         }
-        let networks = networks.resolve(client).await?;
-        // An existing container remains owned even if acquisition subsequently
-        // fails readiness. A borrower never acquires rollback authority.
-        let resource = Self::register(
-            id.to_owned(),
-            client.clone(),
-            policy,
-            networks,
-            StartupState::Ready,
-        );
-        Self::ensure_running()?;
+        // A previous inspect may have raced with the last handle's rm(). Never
+        // create networks for an inspected candidate, or pin an absent Docker ID.
+        if client.inspect_optional(id).await?.is_none() {
+            return Err(TestcontainersError::other(ResourceRemoved));
+        }
+        let leases = networks.managed(client, primary).await;
+        let resource = Self::new(id.to_owned(), client.clone(), policy, leases);
+        resource.retain_for_reuse();
+        #[cfg(feature = "watchdog")]
+        crate::watchdog::register(resource.clone(), true);
         Ok(resource)
     }
 
+    #[cfg(feature = "reusable-containers")]
+    pub(crate) async fn acquire(self: &Arc<Self>) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        if !self.container_present() {
+            return Err(TestcontainersError::other(ResourceRemoved));
+        }
+        let guard = self.normal_removal.clone().lock_owned().await;
+        if !self.container_present() {
+            return Err(TestcontainersError::other(ResourceRemoved));
+        }
+        Ok(guard)
+    }
+
     pub(crate) fn finish_startup(&self) -> Result<()> {
-        ContainerRegistry::lock().finish_startup(self)
+        #[cfg(feature = "watchdog")]
+        crate::watchdog::commit(self)?;
+        Ok(())
     }
 
     pub(crate) fn policy(&self) -> CleanupPolicy {
@@ -281,47 +245,124 @@ impl ContainerResource {
     pub(crate) fn client(&self) -> &Arc<Client> {
         &self.client
     }
+    #[cfg(feature = "watchdog")]
+    pub(crate) fn key(&self) -> &ContainerKey {
+        &self.key
+    }
+
+    pub(crate) fn container_present(&self) -> bool {
+        matches!(
+            *self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            RemovalState::Live(_)
+        )
+    }
 
     #[cfg(feature = "watchdog")]
-    pub(crate) fn begin_shutdown() -> Vec<Arc<Self>> {
-        ContainerRegistry::lock().begin_shutdown()
+    pub(crate) fn cleanup_pending(&self) -> bool {
+        self.active_removals
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+            || matches!(
+                *self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                RemovalState::Networks(_)
+            )
     }
 
-    /// An owned task serializes removal for this resource. Cancelling a waiter
-    /// does not cancel cleanup, and escalation waits for any in-flight removal.
-    /// After a failed attempt another caller may retry with the original error type.
+    /// An attempt is owned by its runtime, not by the caller waiting for it.
     pub(crate) async fn remove(self: &Arc<Self>) -> std::result::Result<(), RemovalError> {
         let resource = self.clone();
-        tokio::spawn(async move { resource.remove_inner().await })
-            .await?
-            .map_err(RemovalError::Docker)
+        tokio::spawn(async move {
+            let _operation = resource.normal_removal.lock().await;
+            resource.remove_inner(RemovalMode::Normal).await
+        })
+        .await?
+        .map_err(RemovalError::Docker)
     }
 
-    async fn remove_inner(&self) -> std::result::Result<(), ClientError> {
-        let mut state = self.removal.lock().await;
-        match *state {
-            RemovalState::Complete => return Ok(()),
-            RemovalState::Pending => {}
+    /// Watchdog must not wait on an operation suspended on a user's runtime.
+    /// Docker deletion and local confirmation are idempotent; leases release once.
+    #[cfg(feature = "watchdog")]
+    pub(crate) async fn remove_for_watchdog(&self) -> std::result::Result<(), ClientError> {
+        self.remove_inner(RemovalMode::Watchdog).await
+    }
+
+    async fn remove_inner(&self, mode: RemovalMode) -> std::result::Result<(), ClientError> {
+        #[cfg(feature = "watchdog")]
+        let _attempt = self.removal_intent();
+        if self.container_present() {
+            match self.client.rm(self.id()).await {
+                Ok(()) => {}
+                Err(ClientError::RemoveContainer(BollardError::DockerResponseServerError {
+                    status_code: 404,
+                    ..
+                })) => {}
+                Err(error) => return Err(error),
+            }
         }
-        match self.client.rm(self.id()).await {
-            Ok(()) => {}
-            Err(ClientError::RemoveContainer(BollardError::DockerResponseServerError {
-                status_code: 404,
-                ..
-            })) => {}
-            Err(error) => return Err(error),
+        let networks = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match std::mem::replace(&mut *state, RemovalState::Complete) {
+                RemovalState::Live(networks) | RemovalState::Networks(networks) => {
+                    *state = RemovalState::Networks(networks.clone());
+                    networks
+                }
+                RemovalState::Complete => return Ok(()),
+            }
+        };
+        #[cfg(feature = "reusable-containers")]
+        if let Some(registry) = REUSABLE.get() {
+            let removed = registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.key);
+            drop(removed);
         }
-        // This reconciliation has no await point after confirmed Docker removal.
-        let networks = ContainerRegistry::lock()
-            .containers
-            .remove(&self.key)
-            .map(|entry| entry.networks)
-            .unwrap_or_default();
-        for network in networks {
-            network.release().await;
+        let mut failure = None;
+        for network in &networks {
+            if let Err(error) = network.release(mode).await {
+                failure.get_or_insert(error);
+            }
         }
-        *state = RemovalState::Complete;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = RemovalState::Complete;
+        #[cfg(feature = "watchdog")]
+        crate::watchdog::unregister(&self.key);
         Ok(())
+    }
+
+    #[cfg(feature = "watchdog")]
+    pub(crate) fn removal_intent(&self) -> RemovalIntent<'_> {
+        self.active_removals
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        crate::watchdog::changed();
+        RemovalIntent(self)
+    }
+}
+
+#[cfg(feature = "watchdog")]
+pub(crate) struct RemovalIntent<'a>(&'a ContainerResource);
+
+#[cfg(feature = "watchdog")]
+impl Drop for RemovalIntent<'_> {
+    fn drop(&mut self) {
+        self.0
+            .active_removals
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        crate::watchdog::changed();
     }
 }
 

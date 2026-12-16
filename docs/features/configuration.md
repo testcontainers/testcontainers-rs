@@ -95,12 +95,16 @@ interruptions. On Unix it handles `SIGINT`, `SIGTERM`, and `SIGQUIT`. On Windows
 it handles `CTRL+C`, `CTRL+BREAK`, and console close. The first interrupt tries
 to stop containers gracefully and then removes them; a second interrupt skips
 waiting for graceful stops and force-removes them. A stop request is bounded to
-seven seconds per container, rather than imposing a deadline on all cleanup.
-Windows console close starts force removal immediately because the OS limits
-handler time. Successfully initialized `Always` containers are preserved;
+seven seconds. Graceful cleanup has a seven-second budget; expiration or a
+second interrupt starts force removal with a further two-second budget. Windows
+console close goes directly to that bounded force-removal phase. Network cleanup
+cannot delay process exit indefinitely, and a paused caller runtime does not
+prevent watchdog from issuing its own removal requests. Successfully initialized `Always` containers are preserved;
 `CurrentSession` containers remain eligible for interrupt cleanup even after their
 handles are dropped. Newly created containers remain eligible during startup,
-including `Always` containers, until initialization succeeds. `keep` disables
+including `Always` containers, until initialization succeeds. The handler is
+installed before creation, and shutdown accounts for still-admitted starts that
+return their Docker IDs during the cleanup budget. `keep` disables
 watchdog registration. When removing a reusable container, watchdog cleanup also
 releases its library-managed networks; networks still needed by another reusable
 container are preserved.
@@ -114,6 +118,10 @@ that ordering; an already initialized `Always` container is preserved.
 
 Cancelling an explicit `rm()` future stops waiting for its result. Its cleanup
 continues on the current runtime, which must remain running until cleanup finishes.
+Managed network deletion errors are returned by `rm()` rather than discarded.
+A pending network deletion can be retried without deleting the container again.
+The watchdog feature is optional; ordinary `Drop`, `rm()`, and shared-network
+ownership do not depend on it.
 
 Containers carry `org.testcontainers=true` and
 `org.testcontainers.managed-by=testcontainers` labels for tooling. Reusable

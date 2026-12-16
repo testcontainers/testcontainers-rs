@@ -663,3 +663,66 @@ async fn independent_parallel_containers_share_one_network_until_the_last_owner(
     ));
     Ok(())
 }
+
+#[cfg(feature = "reusable-containers")]
+#[tokio::test]
+async fn reusable_modifier_owns_the_effective_network_and_does_not_create_unused_primary(
+) -> anyhow::Result<()> {
+    use testcontainers::ReuseDirective;
+    let docker = docker_client_instance().await?;
+    for managed_primary in [false, true] {
+        let unused = network_name("unused-primary");
+        let effective = if managed_primary {
+            network_name("effective-primary")
+        } else {
+            "bridge".to_owned()
+        };
+        let owner = if managed_primary {
+            Some(sleeper().with_network(&effective).start().await?)
+        } else {
+            None
+        };
+        let request = || {
+            let primary = effective.clone();
+            sleeper()
+                .with_network(&unused)
+                .with_reuse(ReuseDirective::Always)
+                .with_host_config_modifier(move |host| host.network_mode = Some(primary.clone()))
+        };
+        let container = request().start().await?;
+        let id = container.id().to_owned();
+        container.stop().await?;
+        if let Some(owner) = owner {
+            owner.rm().await?;
+        }
+        let unused_absent = matches!(
+            docker.inspect_network(&unused, None).await,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })
+        );
+        if managed_primary {
+            assert!(docker.inspect_network(&effective, None).await.is_ok());
+        }
+        drop(container);
+        let acquired = request().start().await?;
+        let same = acquired.id() == id;
+        acquired.rm().await?;
+        assert!(
+            unused_absent,
+            "the overridden primary must never be created or retained"
+        );
+        assert!(same);
+        if managed_primary {
+            assert!(matches!(
+                docker.inspect_network(&effective, None).await,
+                Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404,
+                    ..
+                })
+            ));
+        }
+    }
+    Ok(())
+}

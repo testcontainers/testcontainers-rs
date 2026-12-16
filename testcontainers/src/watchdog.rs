@@ -1,7 +1,7 @@
 //! Watchdog that stops and removes containers when the process is interrupted, and force-removes them on a second interrupt or a Windows console close.
 //!
 //! By default, the watchdog is disabled. To enable it, enable the `watchdog` feature.
-//! Its handlers are installed when the first container is registered, and the cleanup runs on a background thread.
+//! Its handlers are installed before the first admitted start, and cleanup runs on a background thread.
 
 use std::{
     future::{poll_fn, Future},
@@ -15,6 +15,9 @@ use futures::future::join_all;
 use tokio::runtime::Runtime;
 
 use crate::core::cleanup::ContainerResource;
+
+mod registry;
+pub(crate) use registry::{admit, changed, check_startup, commit, register, unregister};
 
 /// Seconds Docker gives a container to stop before killing it, small enough to fit nextest's 10 second grace period.
 const STOP_TIMEOUT_SECS: i32 = 5;
@@ -122,11 +125,8 @@ mod platform {
         match events.recv().await {
             ConsoleEvent::Interrupt => super::clean_up(events.recv()).await,
             ConsoleEvent::Close => {
-                let containers = super::ContainerResource::begin_shutdown();
-                let cleanup = super::ContainerCleanup {
-                    containers: &containers,
-                };
-                cleanup.force_remove().await;
+                super::registry::close();
+                super::force_cleanup().await;
             }
         }
 
@@ -188,13 +188,42 @@ async fn next<S>(stream: &mut Option<S>, poll: fn(&mut S, &mut Context<'_>) -> P
 
 /// Stops and removes the registered containers, force-removing them if `escalation` completes first.
 async fn clean_up(escalation: impl Future) {
-    let containers = ContainerResource::begin_shutdown();
-    let cleanup = ContainerCleanup {
-        containers: &containers,
-    };
+    registry::close();
     tokio::select! {
-        () = cleanup.stop_and_remove() => {}
-        _ = escalation => cleanup.force_remove().await,
+        result = tokio::time::timeout(STOP_REQUEST_LIMIT, drain(false)) => {
+            if result.is_err() { force_cleanup().await; }
+        }
+        _ = escalation => force_cleanup().await,
+    }
+}
+
+// Includes already-admitted creates that return IDs after the first snapshot.
+// The caller bounds this loop; an unresponsive daemon never delays exit forever.
+async fn drain(force: bool) {
+    loop {
+        let (containers, admitted) = registry::snapshot();
+        if containers.is_empty() && admitted == 0 {
+            return;
+        }
+        let cleanup = ContainerCleanup {
+            containers: &containers,
+        };
+        if force {
+            cleanup.force_remove().await;
+        } else {
+            cleanup.stop_and_remove().await;
+        }
+        registry::wait_for_change().await;
+    }
+}
+
+async fn force_cleanup() {
+    const FORCE_LIMIT: Duration = Duration::from_secs(2);
+    if tokio::time::timeout(FORCE_LIMIT, drain(true))
+        .await
+        .is_err()
+    {
+        log::warn!("Watchdog cleanup exceeded its force-removal deadline; remaining resources may need external cleanup");
     }
 }
 
@@ -206,15 +235,17 @@ impl ContainerCleanup<'_> {
     async fn stop_and_remove(&self) {
         join_all(self.containers.iter().map(|resource| async move {
             let id = resource.id();
-            let stop = resource.client().stop(id, Some(STOP_TIMEOUT_SECS));
-            match tokio::time::timeout(STOP_REQUEST_LIMIT, stop).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    log::error!("Failed to stop container {id} on interrupt: {error}")
-                }
-                Err(_) => log::error!(
+            if resource.container_present() {
+                let stop = resource.client().stop(id, Some(STOP_TIMEOUT_SECS));
+                match tokio::time::timeout(STOP_REQUEST_LIMIT, stop).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        log::error!("Failed to stop container {id} on interrupt: {error}")
+                    }
+                    Err(_) => log::error!(
                     "Container {id} did not stop within {STOP_REQUEST_LIMIT:?} of the interrupt"
                 ),
+                }
             }
             Self::remove(resource).await;
         }))
@@ -226,7 +257,7 @@ impl ContainerCleanup<'_> {
     }
 
     async fn remove(resource: &Arc<ContainerResource>) {
-        if let Err(error) = resource.remove().await {
+        if let Err(error) = resource.remove_for_watchdog().await {
             log::error!(
                 "Failed to remove container {} on interrupt: {error}",
                 resource.id()

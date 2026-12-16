@@ -170,11 +170,17 @@ async fn remove_labelled(label: &str) -> Vec<String> {
 }
 
 fn unique_label(test: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock after epoch")
         .as_nanos();
-    format!("{test}-{}-{nanos}", std::process::id())
+    format!(
+        "{test}-{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 #[tokio::test]

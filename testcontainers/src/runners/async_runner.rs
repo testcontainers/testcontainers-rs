@@ -155,8 +155,9 @@ where
         let host_port_exposure = HostPortExposure::setup(&mut container_req).await?;
 
         let client = Client::lazy_client().await?;
-        ContainerResource::ensure_running()?;
         let cleanup_policy = CleanupPolicy::for_request(client.config.command(), &container_req);
+        #[cfg(feature = "watchdog")]
+        let _admission = crate::watchdog::admit(cleanup_policy)?;
         let mut create_options: Option<CreateContainerOptions> = None;
 
         let extra_hosts: Vec<_> = container_req
@@ -377,7 +378,10 @@ where
         let reuse_deadline: Option<StartupDeadline> = None;
 
         let create = async {
-            let network = container_req.networks.resolve(&client).await?;
+            let network = container_req
+                .networks
+                .resolve(&client, primary_network.as_deref())
+                .await?;
 
             // create the container with options
             let create_result = client
@@ -412,7 +416,9 @@ where
                 #[cfg(feature = "reusable-containers")]
                 reuse.as_ref().map(|reuse| reuse.coordinator().clone()),
             );
-            ContainerResource::ensure_running()?;
+
+            #[cfg(feature = "watchdog")]
+            crate::watchdog::check_startup()?;
 
             #[cfg(feature = "reusable-containers")]
             if let Some(reuse) = &reuse {

@@ -7,9 +7,6 @@ use tokio::{
     task::JoinHandle,
 };
 
-use super::Client;
-use crate::core::env;
-
 pub(crate) struct Request {
     pub(crate) method: String,
     pub(crate) path: String,
@@ -30,12 +27,12 @@ impl Response {
     }
 }
 
-pub(crate) struct TestDocker {
-    pub(crate) client: Arc<Client>,
+pub(crate) struct DockerApiServer {
+    pub(crate) endpoint: String,
     listener: JoinHandle<()>,
 }
 
-impl TestDocker {
+impl DockerApiServer {
     pub(crate) async fn new<H, F>(handler: H) -> Self
     where
         H: Fn(Request) -> F + Send + Sync + 'static,
@@ -61,16 +58,14 @@ impl TestDocker {
                 });
             }
         });
-        let client = Arc::new(
-            Client::new_with_config(env::Config::for_test(host))
-                .await
-                .expect("test Docker client connects"),
-        );
-        Self { client, listener }
+        Self {
+            endpoint: host,
+            listener,
+        }
     }
 }
 
-impl Drop for TestDocker {
+impl Drop for DockerApiServer {
     fn drop(&mut self) {
         self.listener.abort();
     }

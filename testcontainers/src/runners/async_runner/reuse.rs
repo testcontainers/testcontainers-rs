@@ -30,6 +30,7 @@ pub(super) struct ReuseRequest {
     copies: Vec<CopySnapshot>,
     coordinator: ReuseCoordinator,
     deadline: StartupDeadline,
+    primary_network: Option<String>,
     _lock: OwnedMutexGuard<()>,
 }
 
@@ -69,7 +70,7 @@ impl ReuseRequest {
         let digests: Vec<_> = copies.iter().map(|copy| copy.digest().to_owned()).collect();
         let identity = ReuseIdentity::new(config, options.as_ref(), request.networks(), &digests)?;
         let name = identity.container_name(request.container_name().as_deref(), session.as_deref());
-        let coordinator = ReuseCoordinator::new(client.config.docker_host());
+        let coordinator = ReuseCoordinator::new(client.endpoint());
         let timeout = request.startup_timeout().unwrap_or(DEFAULT_STARTUP_TIMEOUT);
         let deadline = StartupDeadline::new(timeout);
         let lock = deadline.run(coordinator.lock(&name)).await??;
@@ -87,6 +88,10 @@ impl ReuseRequest {
             copies,
             coordinator,
             deadline,
+            primary_network: config
+                .host_config
+                .as_ref()
+                .and_then(|host| host.network_mode.clone()),
             _lock: lock,
         }))
     }
@@ -134,6 +139,7 @@ impl ReuseRequest {
             coordinator: &self.coordinator,
             deadline: self.deadline,
             readiness_since,
+            primary_network: self.primary_network.as_deref(),
         }))
     }
 
@@ -160,6 +166,7 @@ pub(super) struct ExistingContainer<'a> {
     coordinator: &'a ReuseCoordinator,
     deadline: StartupDeadline,
     readiness_since: Option<String>,
+    primary_network: Option<&'a str>,
 }
 
 enum ExistingState {
@@ -177,11 +184,20 @@ impl ExistingContainer<'_> {
         // A borrower does not own rollback: failure must preserve existing resources.
         self.deadline
             .run(async {
-                request.networks.verify_reuse(&client, &self.id).await?;
+                request
+                    .networks
+                    .verify_reuse(&client, &self.id, self.primary_network)
+                    .await?;
                 let policy = CleanupPolicy::for_request(client.config.command(), &request);
-                let resource =
-                    ContainerResource::existing(&self.id, &client, policy, &request.networks)
-                        .await?;
+                let resource = ContainerResource::existing(
+                    &self.id,
+                    &client,
+                    policy,
+                    &request.networks,
+                    self.primary_network,
+                )
+                .await?;
+                let _acquisition = resource.acquire().await?;
                 match self.state {
                     ExistingState::Stopped => {
                         self.coordinator.begin_initialization(&self.id)?;

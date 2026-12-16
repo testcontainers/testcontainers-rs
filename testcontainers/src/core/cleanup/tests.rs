@@ -1,5 +1,8 @@
 use super::*;
-use crate::GenericImage;
+use crate::{
+    test_support::{Response, TestDocker},
+    GenericImage,
+};
 
 #[test]
 fn ordinary_containers_follow_the_global_command() {
@@ -36,89 +39,11 @@ fn keep_overrides_every_reuse_directive() {
     }
 }
 
-#[cfg(all(feature = "watchdog", feature = "reusable-containers"))]
-#[tokio::test]
-async fn startup_commit_and_interrupt_have_one_order() {
-    use crate::core::client::test_server::TestDocker;
-
-    let docker =
-        TestDocker::new(
-            |request| async move { panic!("unexpected Docker request {}", request.path) },
-        )
-        .await;
-    let resource = |id: &str, policy| {
-        Arc::new(ContainerResource {
-            key: ContainerKey {
-                docker_host: "isolated".to_owned(),
-                id: id.to_owned(),
-            },
-            client: docker.client.clone(),
-            policy,
-            removal: tokio::sync::Mutex::new(RemovalState::Pending),
-        })
-    };
-    let insert = |registry: &mut ContainerRegistry, resource: Arc<ContainerResource>| {
-        registry.containers.insert(
-            resource.key.clone(),
-            RegisteredContainer {
-                resource,
-                startup: StartupState::Starting,
-                networks: Vec::new(),
-            },
-        );
-    };
-    let mut committed = ContainerRegistry::default();
-    let persistent = resource("persistent", CleanupPolicy::Persistent);
-    insert(&mut committed, persistent.clone());
-    committed.finish_startup(&persistent).unwrap();
-    assert!(
-        committed.begin_shutdown().is_empty(),
-        "committed Always must survive"
-    );
-    assert!(
-        committed.ensure_running().is_err(),
-        "new starts must be rejected"
-    );
-
-    let mut interrupted = ContainerRegistry::default();
-    insert(&mut interrupted, persistent.clone());
-    let selected = interrupted.begin_shutdown();
-    assert_eq!(selected.len(), 1);
-    assert!(
-        interrupted.finish_startup(&persistent).is_err(),
-        "selected startup must not subsequently report success"
-    );
-
-    let mut mixed = ContainerRegistry::default();
-    for (id, policy) in [
-        ("ordinary", CleanupPolicy::OnDrop),
-        ("session", CleanupPolicy::OnInterrupt),
-        ("persistent", CleanupPolicy::Persistent),
-        ("kept", CleanupPolicy::Keep),
-    ] {
-        let container = resource(id, policy);
-        insert(&mut mixed, container.clone());
-        if policy != CleanupPolicy::Keep {
-            mixed.finish_startup(&container).unwrap();
-        }
-    }
-    let mut selected: Vec<_> = mixed
-        .begin_shutdown()
-        .iter()
-        .map(|resource| resource.id().to_owned())
-        .collect();
-    selected.sort();
-    assert_eq!(selected, ["ordinary", "session"]);
-}
-
 #[tokio::test]
 async fn failed_removal_preserves_ownership_and_can_be_retried() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::core::{
-        client::test_server::{Response, TestDocker},
-        network::NetworkLease,
-    };
+    use crate::core::network::NetworkLease;
 
     let deletes = Arc::new(AtomicUsize::new(0));
     let networks = Arc::new(AtomicUsize::new(0));
@@ -161,21 +86,20 @@ async fn failed_removal_preserves_ownership_and_can_be_retried() {
         "retry".to_owned(),
         docker.client.clone(),
         CleanupPolicy::OnDrop,
-        vec![network],
+        vec![Arc::new(network)],
     );
     assert!(resource.remove().await.is_err());
-    assert!(ContainerRegistry::lock()
-        .containers
-        .contains_key(&resource.key));
+    assert!(resource.container_present());
     assert_eq!(
         networks.load(Ordering::SeqCst),
         0,
         "failed removal must retain dependencies"
     );
     resource.remove().await.unwrap();
-    assert!(!ContainerRegistry::lock()
-        .containers
-        .contains_key(&resource.key));
+    assert!(matches!(
+        *resource.state.lock().unwrap(),
+        RemovalState::Complete
+    ));
     assert_eq!(deletes.load(Ordering::SeqCst), 2);
     assert_eq!(networks.load(Ordering::SeqCst), 1);
 }
@@ -190,13 +114,7 @@ async fn cancelling_rm_waiter_does_not_cancel_owned_cleanup() {
 
     use tokio::sync::Notify;
 
-    use crate::{
-        core::{
-            client::test_server::{Response, TestDocker},
-            network::NetworkLease,
-        },
-        ContainerAsync,
-    };
+    use crate::{core::network::NetworkLease, ContainerAsync};
 
     // Cover cancellation both before Docker confirms removal and while network
     // deletion is pending after the container has already gone.
@@ -253,7 +171,7 @@ async fn cancelling_rm_waiter_does_not_cancel_owned_cleanup() {
             "cancel".to_owned(),
             docker.client.clone(),
             CleanupPolicy::Persistent,
-            vec![network],
+            vec![Arc::new(network)],
         );
         let container = ContainerAsync::construct(
             resource.clone(),
@@ -271,9 +189,7 @@ async fn cancelling_rm_waiter_does_not_cancel_owned_cleanup() {
                 .await
                 .unwrap();
             assert!(
-                !ContainerRegistry::lock()
-                    .containers
-                    .contains_key(&resource.key),
+                matches!(*resource.state.lock().unwrap(), RemovalState::Networks(_)),
                 "confirmed removal must reconcile ownership before any network await"
             );
         }
@@ -292,9 +208,10 @@ async fn cancelling_rm_waiter_does_not_cancel_owned_cleanup() {
             .unwrap();
         assert_eq!(deletes.load(Ordering::SeqCst), 1);
         assert_eq!(network_deletes.load(Ordering::SeqCst), 1);
-        assert!(!ContainerRegistry::lock()
-            .containers
-            .contains_key(&resource.key));
+        assert!(matches!(
+            *resource.state.lock().unwrap(),
+            RemovalState::Complete
+        ));
     }
 }
 
@@ -303,10 +220,7 @@ async fn explicit_rm_preserves_docker_errors_drop_retry_and_borrowed_images() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::{
-        core::{
-            client::test_server::{Response, TestDocker},
-            ImageSelection, WaitFor,
-        },
+        core::{ImageSelection, WaitFor},
         ContainerAsync,
     };
 
@@ -362,103 +276,100 @@ async fn explicit_rm_preserves_docker_errors_drop_retry_and_borrowed_images() {
         ))
     ));
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    assert!(!ContainerRegistry::lock()
-        .containers
-        .contains_key(&resource.key));
+    assert!(matches!(
+        *resource.state.lock().unwrap(),
+        RemovalState::Complete
+    ));
 }
 
-#[cfg(all(feature = "watchdog", feature = "reusable-containers"))]
-#[test]
-fn interrupt_during_real_startup_rejects_success_and_releases_dependencies() {
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .env("TESTCONTAINERS_COMMAND", "remove")
-        .args([
-            "core::cleanup::tests::interrupted_startup_child",
-            "--exact",
-            "--ignored",
-            "--nocapture",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "child failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[cfg(all(feature = "watchdog", feature = "reusable-containers"))]
+#[cfg(feature = "reusable-containers")]
 #[tokio::test]
-#[ignore = "re-executed with an isolated process-wide shutdown state"]
-async fn interrupted_startup_child() {
-    use std::time::Duration;
+async fn a_deleted_reuse_candidate_never_creates_or_retains_a_network() {
+    use crate::core::network::{NetworkAttachment, NetworkAttachments};
+    let docker = TestDocker::new(|request| async move {
+        assert!(request.path.contains("/containers/deleted/json"));
+        Response::new(404, r#"{"message":"no such container"}"#)
+    })
+    .await;
+    let mut networks = NetworkAttachments::default();
+    networks.add(NetworkAttachment::new("must-not-be-created"));
+    assert!(ContainerResource::existing(
+        "deleted",
+        &docker.client,
+        CleanupPolicy::Persistent,
+        &networks,
+        Some("must-not-be-created")
+    )
+    .await
+    .is_err());
+}
 
-    use tokio::sync::Notify;
+#[tokio::test]
+async fn a_network_failure_remains_pending_and_retry_skips_container_deletion() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::{
-        core::{ContainerState, ExecCommand, ImageSelection, WaitFor},
-        runners::AsyncRunner,
-        ImageExt, ReuseDirective,
-    };
-
-    struct PausedImage {
-        entered: Arc<Notify>,
-        release: Arc<Notify>,
-    }
-    impl Image for PausedImage {
-        fn name(&self) -> &str {
-            "alpine"
+    use crate::core::network::NetworkLease;
+    let containers = Arc::new(AtomicUsize::new(0));
+    let networks = Arc::new(AtomicUsize::new(0));
+    let docker = TestDocker::new({
+        let containers = containers.clone();
+        let networks = networks.clone();
+        move |request| {
+            let containers = containers.clone();
+            let networks = networks.clone();
+            async move {
+                if request.method == "GET" {
+                    return Response::new(200, "[]");
+                }
+                if request.path.ends_with("/networks/create") {
+                    return Response::new(201, r#"{"Id":"retry-network","Warning":""}"#);
+                }
+                if request.path.contains("/containers/") {
+                    containers.fetch_add(1, Ordering::SeqCst);
+                    return Response::new(204, "");
+                }
+                if networks.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Response::new(500, r#"{"message":"retry"}"#)
+                } else {
+                    Response::new(204, "")
+                }
+            }
         }
-        fn image_selection(&self) -> ImageSelection {
-            ImageSelection::from_tag("3.22")
-        }
-        fn ready_conditions(&self) -> Vec<WaitFor> {
-            vec![]
-        }
-        fn cmd(&self) -> impl IntoIterator<Item = impl Into<std::borrow::Cow<'_, str>>> {
-            ["sleep", "120"]
-        }
-        async fn exec_after_start_async(&self, _state: ContainerState) -> Result<Vec<ExecCommand>> {
-            self.entered.notify_one();
-            self.release.notified().await;
-            Ok(vec![])
-        }
-    }
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let network = format!("tc-interrupted-start-{}", std::process::id());
-    let starting = tokio::spawn(
-        PausedImage {
-            entered: entered.clone(),
-            release: release.clone(),
-        }
-        .with_network(&network)
-        .with_reuse(ReuseDirective::Always)
-        .start(),
-    );
-    tokio::time::timeout(Duration::from_secs(30), entered.notified())
-        .await
-        .unwrap();
-    let selected = ContainerResource::begin_shutdown();
-    release.notify_one();
-    let result = tokio::time::timeout(Duration::from_secs(10), starting)
+    })
+    .await;
+    let lease = NetworkLease::acquire("network", docker.client.clone())
         .await
         .unwrap()
         .unwrap();
-    let rejected = result.is_err();
-    // Clean up even if startup unexpectedly returned a successful reusable handle.
-    for resource in &selected {
-        resource.remove().await.unwrap();
-    }
-    assert!(
-        rejected,
-        "startup selected for cleanup must not report success"
+    let resource = ContainerResource::created(
+        "network-retry".to_owned(),
+        docker.client.clone(),
+        CleanupPolicy::OnDrop,
+        vec![Arc::new(lease)],
     );
-    assert_eq!(selected.len(), 1);
-    assert!(!selected[0].client().network_exists(&network).await.unwrap());
-    assert!(GenericImage::new("must-not-be-created", "unused")
-        .start()
+    assert!(resource.remove().await.is_err());
+    assert!(matches!(
+        *resource.state.lock().unwrap(),
+        RemovalState::Networks(_)
+    ));
+    resource.remove().await.unwrap();
+    assert_eq!(containers.load(Ordering::SeqCst), 1);
+    assert_eq!(networks.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn the_connected_endpoint_does_not_follow_later_config_resolution() {
+    use crate::core::env::Config;
+    let docker =
+        TestDocker::new(|request| async move { panic!("unexpected {}", request.path) }).await;
+    let endpoint = docker.client.endpoint().to_owned();
+    let mut client = Client::new_with_config(Config::for_test(endpoint.clone()))
         .await
-        .is_err());
+        .unwrap();
+    client.config = Config::for_test("tcp://different.invalid:1234".to_owned());
+    assert_eq!(client.endpoint(), endpoint);
+    assert_eq!(
+        client.docker_hostname().await.unwrap().to_string(),
+        "127.0.0.1"
+    );
 }

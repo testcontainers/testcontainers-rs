@@ -117,3 +117,6 @@ pub mod runners;
 /// Re-export of the `bollard` crate to allow direct interaction with the Docker API.
 /// This also solves potential version conflicts between `testcontainers` and `bollard` deps.
 pub use bollard;
+
+#[cfg(test)]
+pub(crate) mod test_support;

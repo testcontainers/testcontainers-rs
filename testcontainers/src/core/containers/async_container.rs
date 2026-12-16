@@ -239,6 +239,8 @@ impl ContainerCleanup {
     const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
     async fn remove(self) -> Result<()> {
+        #[cfg(feature = "watchdog")]
+        let _intent = self.resource.removal_intent();
         if let Some(logs) = self.logs {
             // Keep the existing forced-removal semantics; first close the log stream
             // while the container and its buffered Docker logs still exist.
@@ -637,10 +639,6 @@ mod tests {
             let container = image.start().await?;
 
             assert!(!container.dropped);
-            assert_eq!(
-                container.resource.policy(),
-                crate::core::cleanup::CleanupPolicy::Persistent
-            );
 
             container.id().to_string()
         };
