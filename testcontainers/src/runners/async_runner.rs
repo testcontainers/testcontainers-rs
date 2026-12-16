@@ -21,11 +21,10 @@ use crate::{core::ReuseError, ReuseDirective};
 use crate::{
     core::{
         async_drop,
+        cleanup::{CleanupPolicy, ContainerResource},
         client::{Client, ClientError},
-        env,
         error::Result,
         mounts::{AccessMode, Mount, MountType},
-        network::Network,
         CgroupnsMode, ContainerState,
     },
     ContainerAsync, ContainerRequest, Image,
@@ -43,27 +42,20 @@ const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// containers it stays armed until readiness and startup hooks finish, because
 /// their normal `Drop` deliberately preserves the container.
 struct CreatedContainerGuard {
-    id: String,
-    client: Arc<Client>,
+    resource: Arc<ContainerResource>,
     armed: bool,
-    // Retain managed networks until container removal has completed.
-    _networks: Vec<Arc<Network>>,
     #[cfg(feature = "reusable-containers")]
     reuse: Option<ReuseCoordinator>,
 }
 
 impl CreatedContainerGuard {
     fn new(
-        id: String,
-        client: Arc<Client>,
-        networks: Vec<Arc<Network>>,
+        resource: Arc<ContainerResource>,
         #[cfg(feature = "reusable-containers")] reuse: Option<ReuseCoordinator>,
     ) -> Self {
         Self {
-            id,
-            client,
+            resource,
             armed: true,
-            _networks: networks,
             #[cfg(feature = "reusable-containers")]
             reuse,
         }
@@ -80,41 +72,31 @@ impl Drop for CreatedContainerGuard {
             return;
         }
 
-        let id = self.id.clone();
-        let client = self.client.clone();
-        let command = client.config.command();
+        let resource = self.resource.clone();
+        let id = resource.id().to_owned();
+        if !resource.policy().remove_on_failed_start() {
+            return;
+        }
         #[cfg(feature = "reusable-containers")]
         let reuse = self.reuse.clone();
 
         async_drop::async_drop(async move {
             log::trace!("Container {id} did not finish startup, cleaning up");
-            match command {
-                env::Command::Remove => match client.rm(&id).await {
-                    // a container that is still there stays registered, so that the watchdog
-                    // can still remove it on a termination signal
-                    Ok(())
-                    | Err(ClientError::RemoveContainer(
-                        BollardError::DockerResponseServerError {
-                            status_code: 404, ..
-                        },
-                    )) => {
-                        #[cfg(feature = "reusable-containers")]
-                        if let Some(reuse) = reuse {
-                            if let Err(error) = reuse.clear_initialization(&id) {
-                                log::error!(
-                                    "Failed to clear initialization state for {id}: {error}"
-                                );
-                            }
+            match resource.remove().await {
+                // a container that is still there stays registered, so that the watchdog
+                // can still remove it on a termination signal
+                Ok(()) =>
+                {
+                    #[cfg(feature = "reusable-containers")]
+                    if let Some(reuse) = reuse {
+                        if let Err(error) = reuse.clear_initialization(&id) {
+                            log::error!("Failed to clear initialization state for {id}: {error}");
                         }
-                        #[cfg(feature = "watchdog")]
-                        crate::watchdog::unregister(&id);
                     }
-                    Err(e) => {
-                        log::error!("Failed to remove container with unfinished startup: {e}");
-                    }
-                },
-                // a kept container was never registered with the watchdog
-                env::Command::Keep => {}
+                }
+                Err(e) => {
+                    log::error!("Failed to remove container with unfinished startup: {e}");
+                }
             }
         });
     }
@@ -173,6 +155,8 @@ where
         let host_port_exposure = HostPortExposure::setup(&mut container_req).await?;
 
         let client = Client::lazy_client().await?;
+        ContainerResource::ensure_running()?;
+        let cleanup_policy = CleanupPolicy::for_request(client.config.command(), &container_req);
         let mut create_options: Option<CreateContainerOptions> = None;
 
         let extra_hosts: Vec<_> = container_req
@@ -417,17 +401,18 @@ where
             }?;
 
             // removes the container again if starting it fails or times out
-            let mut guard = CreatedContainerGuard::new(
+            let resource = ContainerResource::created(
                 container_id.clone(),
                 client.clone(),
-                network.clone(),
+                cleanup_policy,
+                network,
+            );
+            let mut guard = CreatedContainerGuard::new(
+                resource.clone(),
                 #[cfg(feature = "reusable-containers")]
                 reuse.as_ref().map(|reuse| reuse.coordinator().clone()),
             );
-            #[cfg(feature = "watchdog")]
-            if client.config.command() == env::Command::Remove {
-                crate::watchdog::register(&client, container_id.clone());
-            }
+            ContainerResource::ensure_running()?;
 
             #[cfg(feature = "reusable-containers")]
             if let Some(reuse) = &reuse {
@@ -469,10 +454,8 @@ where
                 }
 
                 let container = ContainerAsync::new(
-                    container_id,
-                    client.clone(),
+                    resource,
                     container_req,
-                    network,
                     #[cfg(feature = "host-port-exposure")]
                     host_port_exposure,
                 )
@@ -486,7 +469,7 @@ where
                 if let Some(reuse) = &reuse {
                     reuse.coordinator().clear_initialization(container.id())?;
                 }
-                container.finish_startup().await;
+                container.finish_startup()?;
                 guard.disarm();
 
                 Ok(container)
@@ -562,7 +545,7 @@ mod tests {
     #[cfg(feature = "reusable-containers")]
     use crate::{core::reuse::session_id, ReuseDirective};
     use crate::{
-        core::{error::WaitContainerError, BuildImageOptions, IntoContainerPort, WaitFor},
+        core::{env, error::WaitContainerError, BuildImageOptions, IntoContainerPort, WaitFor},
         images::generic::GenericImage,
         runners::AsyncBuilder,
         GenericBuildableImage, ImageExt,

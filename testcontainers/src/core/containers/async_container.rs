@@ -6,11 +6,9 @@ use super::host::HostPortExposure;
 use crate::{
     core::{
         async_drop,
-        cleanup::CleanupPolicy,
-        client::{Client, ClientError},
+        cleanup::ContainerResource,
         copy::CopyFileFromContainer,
-        error::Result,
-        network::Network,
+        error::{Result, TestcontainersError},
         ContainerState,
     },
     ContainerRequest, Image,
@@ -43,12 +41,11 @@ pub(crate) mod raw;
 pub struct ContainerAsync<I: Image> {
     pub(super) raw: raw::RawContainer,
     image: ContainerRequest<I>,
-    network: Vec<Arc<Network>>,
+    resource: Arc<ContainerResource>,
     dropped: bool,
     log_task: Option<LogConsumerTask>,
     #[cfg(feature = "host-port-exposure")]
     host_port_exposure: Option<HostPortExposure>,
-    cleanup_policy: CleanupPolicy,
 }
 
 impl<I> ContainerAsync<I>
@@ -58,18 +55,14 @@ where
     /// Constructs a new container given an id, a docker client and the image.
     /// ContainerAsync::new().await
     pub(crate) async fn new(
-        id: String,
-        docker_client: Arc<Client>,
+        resource: Arc<ContainerResource>,
         container_req: ContainerRequest<I>,
-        network: Vec<Arc<Network>>,
         #[cfg(feature = "host-port-exposure")] host_port_exposure: Option<HostPortExposure>,
     ) -> Result<ContainerAsync<I>> {
         let ready_conditions = container_req.ready_conditions();
         let container = Self::construct(
-            id,
-            docker_client,
+            resource,
             container_req,
-            network,
             #[cfg(feature = "host-port-exposure")]
             host_port_exposure,
         );
@@ -82,25 +75,19 @@ where
     }
 
     pub(crate) fn construct(
-        id: String,
-        docker_client: Arc<Client>,
+        resource: Arc<ContainerResource>,
         mut container_req: ContainerRequest<I>,
-        network: Vec<Arc<Network>>,
         #[cfg(feature = "host-port-exposure")] host_port_exposure: Option<HostPortExposure>,
     ) -> ContainerAsync<I> {
-        let cleanup_policy =
-            CleanupPolicy::for_request(docker_client.config.command(), &container_req);
-
         let log_consumers = std::mem::take(&mut container_req.log_consumers);
         let mut container = ContainerAsync {
-            raw: raw::RawContainer::new(id, docker_client),
+            raw: raw::RawContainer::new(resource.id().to_owned(), resource.client().clone()),
             image: container_req,
-            network,
+            resource,
             dropped: false,
             log_task: None,
             #[cfg(feature = "host-port-exposure")]
             host_port_exposure,
-            cleanup_policy,
         };
 
         if !log_consumers.is_empty() {
@@ -115,17 +102,8 @@ where
     }
 
     /// Commit lifecycle policy only after startup and hooks have succeeded.
-    pub(crate) async fn finish_startup(&self) {
-        #[cfg(feature = "reusable-containers")]
-        if self.cleanup_policy.retain_networks() {
-            Network::retain(self.docker_client(), self.id(), &self.network).await;
-        }
-        #[cfg(feature = "watchdog")]
-        if self.cleanup_policy.remove_on_interrupt() {
-            crate::watchdog::register(self.docker_client(), self.id().to_owned());
-        } else {
-            crate::watchdog::unregister(self.id());
-        }
+    pub(crate) fn finish_startup(&self) -> Result<()> {
+        self.resource.finish_startup()
     }
 
     /// Returns a reference to the [`Image`] of this container.
@@ -212,8 +190,7 @@ where
 
     fn cleanup(&mut self) -> ContainerCleanup {
         ContainerCleanup {
-            id: self.id().to_owned(),
-            client: self.docker_client().clone(),
+            resource: self.resource.clone(),
             logs: self.log_task.take(),
         }
     }
@@ -222,26 +199,39 @@ where
     ///
     /// When log consumers are configured, force-stops the container and waits up to five
     /// seconds for pending log delivery before removing it. A slow or failed
-    /// consumer does not prevent removal.
+    /// consumer does not prevent removal. Once polled, cleanup continues on the
+    /// current runtime even if the caller cancels this future. The runtime must
+    /// remain running for cleanup to finish.
     pub async fn rm(mut self) -> Result<()> {
         log::debug!("Deleting docker container {}", self.id());
 
-        self.cleanup().remove().await?;
-
-        #[cfg(feature = "reusable-containers")]
-        Network::release(self.docker_client(), self.id()).await;
-
-        #[cfg(feature = "watchdog")]
-        crate::watchdog::unregister(self.id());
-
+        let cleanup = self.cleanup();
         self.dropped = true;
-        Ok(())
+        // The task owns cleanup without requiring the image to be 'static.
+        // Cancelling its waiter does not discard an in-progress operation.
+        tokio::spawn(async move {
+            let resource = cleanup.resource.clone();
+            let result = cleanup.remove().await;
+            // Previously a failed explicit rm dropped the consumed handle and
+            // retried ordinary cleanup. Preserve that behavior without moving I
+            // into a 'static task.
+            if result.is_err() && resource.policy().remove_on_drop() {
+                if let Err(error) = resource.remove().await {
+                    log::error!(
+                        "Failed to remove container {} after explicit removal failed: {error}",
+                        resource.id()
+                    );
+                }
+            }
+            result
+        })
+        .await
+        .map_err(TestcontainersError::other)?
     }
 }
 
 struct ContainerCleanup {
-    id: String,
-    client: Arc<Client>,
+    resource: Arc<ContainerResource>,
     logs: Option<LogConsumerTask>,
 }
 
@@ -252,31 +242,26 @@ impl ContainerCleanup {
         if let Some(logs) = self.logs {
             // Keep the existing forced-removal semantics; first close the log stream
             // while the container and its buffered Docker logs still exist.
-            match tokio::time::timeout(Self::STOP_TIMEOUT, self.client.stop(&self.id, Some(0)))
-                .await
+            match tokio::time::timeout(
+                Self::STOP_TIMEOUT,
+                self.resource.client().stop(self.resource.id(), Some(0)),
+            )
+            .await
             {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => log::debug!(
                     "Failed to stop container {} before draining logs: {error}",
-                    self.id
+                    self.resource.id()
                 ),
                 Err(_) => log::warn!(
                     "Timed out stopping container {} before draining logs",
-                    self.id
+                    self.resource.id()
                 ),
             }
-            logs.drain(&self.id).await;
+            logs.drain(self.resource.id()).await;
         }
-        match self.client.rm(&self.id).await {
-            Ok(()) => Ok(()),
-            // Docker may have removed the container after stop when AutoRemove is enabled.
-            Err(ClientError::RemoveContainer(
-                bollard::errors::Error::DockerResponseServerError {
-                    status_code: 404, ..
-                },
-            )) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        self.resource.remove().await?;
+        Ok(())
     }
 }
 
@@ -290,7 +275,7 @@ where
         repr.field("id", &self.id())
             .field("image", &self.image)
             .field("command", &self.docker_client().config.command())
-            .field("network", &self.network)
+            .field("resource", &self.resource)
             .field("dropped", &self.dropped);
 
         #[cfg(feature = "host-port-exposure")]
@@ -298,8 +283,6 @@ where
             "host_port_exposure",
             &self.host_port_exposure.as_ref().map(|_| true),
         );
-
-        repr.field("cleanup_policy", &self.cleanup_policy);
 
         repr.finish()
     }
@@ -315,7 +298,7 @@ where
             exposure.shutdown();
         }
 
-        if !self.dropped && self.cleanup_policy.remove_on_drop() {
+        if !self.dropped && self.resource.policy().remove_on_drop() {
             let id = self.id().to_string();
             let mut cleanup = self.cleanup();
             if cleanup.logs.is_some()
@@ -334,9 +317,6 @@ where
                     log::error!("Failed to remove container on drop: {e}");
                     return;
                 }
-                #[cfg(feature = "watchdog")]
-                crate::watchdog::unregister(&id);
-
                 log::debug!("Container {id} was successfully dropped");
             };
 
@@ -657,7 +637,10 @@ mod tests {
             let container = image.start().await?;
 
             assert!(!container.dropped);
-            assert_eq!(container.cleanup_policy, super::CleanupPolicy::Persistent);
+            assert_eq!(
+                container.resource.policy(),
+                crate::core::cleanup::CleanupPolicy::Persistent
+            );
 
             container.id().to_string()
         };

@@ -41,7 +41,9 @@ See [container cleanup](configuration.md#container-cleanup) for other cleanup
 options. With the optional `watchdog` feature, process interruptions remove
 `CurrentSession` containers, including those whose handles have been dropped;
 `Always` containers are preserved after successful initialization. Global `keep`
-disables both kinds of automatic cleanup.
+disables both kinds of automatic cleanup. If interrupt cleanup begins before a
+new container finishes startup, that startup returns an error and the new resource
+is eligible for cleanup. Once cleanup has begun, further starts are rejected.
 
 Successfully initialized reusable containers also retain their library-managed
 networks, including while stopped and after handles are dropped. Explicit `rm()`

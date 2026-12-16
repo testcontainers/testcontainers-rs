@@ -1,9 +1,10 @@
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, Mutex as StdMutex, OnceLock, Weak},
 };
 
+use bollard::errors::Error as BollardError;
 use tokio::sync::Mutex;
 
 use crate::core::{
@@ -163,11 +164,11 @@ impl NetworkAttachments {
     pub(crate) async fn resolve(
         &self,
         client: &Arc<Client>,
-    ) -> Result<Vec<Arc<Network>>, ClientError> {
+    ) -> Result<Vec<NetworkLease>, ClientError> {
         let mut guards = Vec::new();
         for network in &self.0 {
             if !network.is_mode() {
-                if let Some(guard) = Network::new(&network.name, client.clone()).await? {
+                if let Some(guard) = NetworkLease::acquire(&network.name, client.clone()).await? {
                     guards.push(guard);
                 }
             }
@@ -254,155 +255,133 @@ impl NetworkAttachments {
     }
 }
 
+/// Each name has its own operation lock. The registry itself never spans Docker I/O.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NetworkKey {
+    docker_host: String,
+    name: String,
+}
+
+type NetworkSlot = Mutex<Weak<Network>>;
+
 #[derive(Default)]
 struct NetworkRegistry {
-    created: HashMap<(String, String), Weak<Network>>,
-    // A successful reusable container owns these guards even without a handle.
-    #[cfg(feature = "reusable-containers")]
-    retained: HashMap<(String, String), Vec<Arc<Network>>>,
+    slots: HashMap<NetworkKey, Arc<NetworkSlot>>,
 }
 
-static NETWORKS: OnceLock<Mutex<NetworkRegistry>> = OnceLock::new();
+static NETWORKS: OnceLock<StdMutex<NetworkRegistry>> = OnceLock::new();
 
-fn networks() -> &'static Mutex<NetworkRegistry> {
-    NETWORKS.get_or_init(|| Mutex::new(NetworkRegistry::default()))
+impl NetworkRegistry {
+    fn slot(key: &NetworkKey) -> Arc<NetworkSlot> {
+        let mut registry = NETWORKS
+            .get_or_init(StdMutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Failed or cancelled resolution can leave an empty slot. Active
+        // owners and operations each hold their own Arc and are never pruned.
+        registry.slots.retain(|_, slot| Arc::strong_count(slot) > 1);
+        registry.slots.entry(key.clone()).or_default().clone()
+    }
+
+    fn forget(key: &NetworkKey, slot: &Arc<NetworkSlot>) {
+        let mut registry = NETWORKS
+            .get_or_init(StdMutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The map and the completed operation are the only users. A waiter keeps
+        // its own Arc, so it cannot accidentally move to a different operation lock.
+        if Arc::strong_count(slot) == 2 {
+            registry.slots.remove(key);
+        }
+    }
 }
 
-pub(crate) struct Network {
+/// Passive network metadata. Dropping an Arc never performs Docker I/O.
+struct Network {
     name: String,
     id: String,
     client: Arc<Client>,
 }
 
-impl Network {
-    #[cfg(feature = "reusable-containers")]
-    pub(crate) async fn retain(client: &Client, container: &str, guards: &[Arc<Self>]) {
-        if guards.is_empty() {
-            return;
-        }
-        networks()
-            .lock()
-            .await
-            .retained
-            .entry((
-                client.config.docker_host().into_owned(),
-                container.to_owned(),
-            ))
-            .or_insert_with(|| guards.to_vec());
-    }
+/// One independent owner of a managed network. Multiple containers and tests
+/// may own the same network; Weak lookup does not keep an unused network alive.
+#[derive(Debug)]
+pub(crate) struct NetworkLease(Option<NetworkOwner>);
 
-    #[cfg(feature = "reusable-containers")]
-    pub(crate) async fn release(client: &Client, container: &str) {
-        let guards = networks().lock().await.retained.remove(&(
-            client.config.docker_host().into_owned(),
-            container.to_owned(),
-        ));
-        // Drop guards outside the registry lock: network cleanup takes it too.
-        drop(guards);
-    }
+#[derive(Debug)]
+struct NetworkOwner {
+    network: Arc<Network>,
+    slot: Arc<NetworkSlot>,
+    key: NetworkKey,
+}
 
-    /// Interrupt cleanup cannot rely on handle destructors: signal termination
-    /// skips them. Preserve networks still retained by surviving reusable owners.
-    #[cfg(feature = "watchdog")]
-    pub(crate) async fn remove_after_interrupt(client: &Client) {
-        let candidates: Vec<_> = {
-            let registry = networks().lock().await;
-            registry
-                .created
-                .iter()
-                .filter(|((host, _), _)| host == client.config.docker_host().as_ref())
-                .filter_map(|(_, weak)| weak.upgrade())
-                .filter(|_network| {
-                    #[cfg(feature = "reusable-containers")]
-                    {
-                        !registry
-                            .retained
-                            .values()
-                            .flatten()
-                            .any(|retained| Arc::ptr_eq(retained, _network))
-                    }
-                    #[cfg(not(feature = "reusable-containers"))]
-                    true
-                })
-                .collect()
-        };
-        for network in candidates {
-            if let Err(error) = client.remove_network(&network.id).await {
-                log::error!(
-                    "Failed to remove network {} on interrupt: {error}",
-                    network.name
-                );
-            }
-        }
-    }
-
-    pub(crate) async fn new(
+impl NetworkLease {
+    pub(crate) async fn acquire(
         name: impl Into<String>,
         client: Arc<Client>,
-    ) -> Result<Option<Arc<Self>>, ClientError> {
+    ) -> Result<Option<Self>, ClientError> {
         let name = name.into();
-        let key = (client.config.docker_host().into_owned(), name.clone());
-        let mut guard = networks().lock().await;
-        let network = if let Some(network) = guard.created.get(&key).and_then(Weak::upgrade) {
+        let key = NetworkKey {
+            docker_host: client.config.docker_host().into_owned(),
+            name: name.clone(),
+        };
+        let slot = NetworkRegistry::slot(&key);
+        let mut current = slot.lock().await;
+        let network = if let Some(network) = current.upgrade() {
             network
         } else {
             if client.network_exists(&name).await? {
-                // Networks already exists and created outside the testcontainers
+                // Existing external networks are never adopted for cleanup.
+                NetworkRegistry::forget(&key, &slot);
                 return Ok(None);
             }
-
             let id = client.create_network(&name).await?;
-
-            let created = Arc::new(Self {
-                name: name.clone(),
-                id,
-                client,
-            });
-
-            guard.created.insert(key, Arc::downgrade(&created));
-
-            created
+            let network = Arc::new(Network { name, id, client });
+            *current = Arc::downgrade(&network);
+            network
         };
-
-        Ok(Some(network))
+        drop(current);
+        Ok(Some(Self(Some(NetworkOwner { network, slot, key }))))
     }
 }
 
-impl Drop for Network {
-    fn drop(&mut self) {
-        if self.client.config.command() == env::Command::Remove {
-            let client = self.client.clone();
-            let name = self.name.clone();
-            let id = self.id.clone();
-            let key = (client.config.docker_host().into_owned(), name.clone());
-
-            let drop_task = async move {
-                log::trace!("Drop was called for network {name}, cleaning up");
-                let mut guard = networks().lock().await;
-
-                // check the strong count under the lock to avoid any possible race-conditions.
-                let is_network_in_use = guard
-                    .created
-                    .get(&key)
-                    .filter(|weak| weak.strong_count() > 0)
-                    .is_some();
-
-                if is_network_in_use {
-                    log::trace!("Network {name} was not dropped because it is still in use");
-                } else {
-                    guard.created.remove(&key);
-                    match client.remove_network(&id).await {
-                        Ok(_) => {
-                            log::trace!("Network {name} was successfully dropped");
-                        }
-                        Err(_) => {
-                            log::error!("Failed to remove network {name} on drop");
-                        }
+impl NetworkOwner {
+    async fn release(self) {
+        let _operation = self.slot.lock().await;
+        // Unlike try_unwrap followed by Drop, into_inner safely hands the last
+        // owner the value even when several owners release concurrently.
+        if let Some(network) = Arc::into_inner(self.network) {
+            if network.client.config.command() == env::Command::Remove {
+                match network.client.remove_network(&network.id).await {
+                    Ok(()) => log::trace!("Removed managed network {}", network.name),
+                    Err(ClientError::RemoveNetwork(BollardError::DockerResponseServerError {
+                        status_code: 404,
+                        ..
+                    })) => {}
+                    Err(error) => {
+                        log::error!("Failed to remove managed network {}: {error}", network.name)
                     }
                 }
-            };
+            }
+            NetworkRegistry::forget(&self.key, &self.slot);
+        }
+    }
+}
 
-            async_drop::async_drop(drop_task);
+impl NetworkLease {
+    pub(crate) async fn release(mut self) {
+        if let Some(owner) = self.0.take() {
+            owner.release().await;
+        }
+    }
+}
+
+impl Drop for NetworkLease {
+    fn drop(&mut self) {
+        // Fallback for cancelled network resolution, before a container ID exists.
+        // Normal removal takes the owner and awaits release explicitly.
+        if let Some(owner) = self.0.take() {
+            async_drop::async_drop(owner.release());
         }
     }
 }
@@ -415,3 +394,6 @@ impl fmt::Debug for Network {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests;

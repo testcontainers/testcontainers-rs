@@ -11,6 +11,7 @@ use super::{startup::StartupDeadline, DEFAULT_STARTUP_TIMEOUT};
 use crate::core::containers::host::HostPortExposure;
 use crate::{
     core::{
+        cleanup::{CleanupPolicy, ContainerResource},
         client::{Client, ClientError},
         containers::async_container::raw::RawContainer,
         copy::CopySnapshot,
@@ -177,7 +178,10 @@ impl ExistingContainer<'_> {
         self.deadline
             .run(async {
                 request.networks.verify_reuse(&client, &self.id).await?;
-                let networks = request.networks.resolve(&client).await?;
+                let policy = CleanupPolicy::for_request(client.config.command(), &request);
+                let resource =
+                    ContainerResource::existing(&self.id, &client, policy, &request.networks)
+                        .await?;
                 match self.state {
                     ExistingState::Stopped => {
                         self.coordinator.begin_initialization(&self.id)?;
@@ -204,14 +208,12 @@ impl ExistingContainer<'_> {
                     self.coordinator.clear_initialization(&self.id)?;
                 }
                 let container = ContainerAsync::construct(
-                    self.id,
-                    client,
+                    resource,
                     request,
-                    networks,
                     #[cfg(feature = "host-port-exposure")]
                     host_port_exposure,
                 );
-                container.finish_startup().await;
+                container.finish_startup()?;
                 Ok(container)
             })
             .await?

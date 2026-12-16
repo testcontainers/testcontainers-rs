@@ -4,9 +4,8 @@
 //! Its handlers are installed when the first container is registered, and the cleanup runs on a background thread.
 
 use std::{
-    collections::BTreeSet,
     future::{poll_fn, Future},
-    sync::{mpsc, Arc, Mutex, OnceLock},
+    sync::{mpsc, Arc, OnceLock},
     task::{Context, Poll},
     thread,
     time::Duration,
@@ -15,17 +14,17 @@ use std::{
 use futures::future::join_all;
 use tokio::runtime::Runtime;
 
-use crate::core::client::Client;
+use crate::core::cleanup::ContainerResource;
 
 /// Seconds Docker gives a container to stop before killing it, small enough to fit nextest's 10 second grace period.
 const STOP_TIMEOUT_SECS: i32 = 5;
 /// How long removal waits for the stop request, since Docker answers it only once a killed container has exited.
 const STOP_REQUEST_LIMIT: Duration = Duration::from_secs(7);
 
-static WATCHDOG: OnceLock<Mutex<Watchdog>> = OnceLock::new();
+static WATCHDOG: OnceLock<()> = OnceLock::new();
 
 /// Installs the signal handlers before returning, so a signal from then on reaches the background thread.
-fn start(docker: Arc<Client>) {
+fn start() {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -42,7 +41,7 @@ fn start(docker: Arc<Client>) {
     // The thread starts before any handler is installed, so a failed spawn leaves no interrupt unhandled.
     let spawned = thread::Builder::new()
         .name("testcontainers-watchdog".into())
-        .spawn(move || watch(&docker, &receiver));
+        .spawn(move || watch(&receiver));
     if let Err(error) = spawned {
         log::error!(
             "Failed to start the watchdog thread, interrupts keep their default behaviour: {error}"
@@ -60,11 +59,11 @@ fn start(docker: Arc<Client>) {
     }
 }
 
-fn watch(docker: &Client, receiver: &mpsc::Receiver<(Runtime, platform::Events)>) {
+fn watch(receiver: &mpsc::Receiver<(Runtime, platform::Events)>) {
     let Ok((runtime, events)) = receiver.recv() else {
         return;
     };
-    runtime.block_on(platform::watch(docker, events));
+    runtime.block_on(platform::watch(events));
 }
 
 #[cfg(unix)]
@@ -73,11 +72,10 @@ mod platform {
     use tokio::signal::unix::{signal, Signal, SignalKind};
 
     use super::{install, next};
-    use crate::core::client::Client;
 
-    pub(super) async fn watch(docker: &Client, mut events: Events) {
+    pub(super) async fn watch(mut events: Events) {
         let signal = events.recv().await;
-        super::clean_up(docker, events.recv()).await;
+        super::clean_up(events.recv()).await;
 
         let _ = signal_hook::low_level::emulate_default_handler(signal);
     }
@@ -115,19 +113,17 @@ mod platform {
     use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, CtrlBreak, CtrlC, CtrlClose};
 
     use super::{install, next};
-    use crate::core::client::Client;
 
     /// Exit code the default console control handler ends the process with.
     const STATUS_CONTROL_C_EXIT: i32 = 0xC000_013A_u32.cast_signed();
 
     /// Exits the way the default console handler would have, since listening for events replaced it.
-    pub(super) async fn watch(docker: &Client, mut events: Events) {
+    pub(super) async fn watch(mut events: Events) {
         match events.recv().await {
-            ConsoleEvent::Interrupt => super::clean_up(docker, events.recv()).await,
+            ConsoleEvent::Interrupt => super::clean_up(events.recv()).await,
             ConsoleEvent::Close => {
-                let containers = super::registered_containers();
+                let containers = super::ContainerResource::begin_shutdown();
                 let cleanup = super::ContainerCleanup {
-                    docker,
                     containers: &containers,
                 };
                 cleanup.force_remove().await;
@@ -191,10 +187,9 @@ async fn next<S>(stream: &mut Option<S>, poll: fn(&mut S, &mut Context<'_>) -> P
 }
 
 /// Stops and removes the registered containers, force-removing them if `escalation` completes first.
-async fn clean_up(docker: &Client, escalation: impl Future) {
-    let containers = registered_containers();
+async fn clean_up(escalation: impl Future) {
+    let containers = ContainerResource::begin_shutdown();
     let cleanup = ContainerCleanup {
-        docker,
         containers: &containers,
     };
     tokio::select! {
@@ -203,23 +198,15 @@ async fn clean_up(docker: &Client, escalation: impl Future) {
     }
 }
 
-fn registered_containers() -> Vec<String> {
-    WATCHDOG
-        .get()
-        .and_then(|watchdog| watchdog.lock().ok())
-        .map(|s| s.containers.iter().cloned().collect())
-        .unwrap_or_default()
-}
-
 struct ContainerCleanup<'a> {
-    docker: &'a Client,
-    containers: &'a [String],
+    containers: &'a [Arc<ContainerResource>],
 }
 
 impl ContainerCleanup<'_> {
     async fn stop_and_remove(&self) {
-        join_all(self.containers.iter().map(|id| async move {
-            let stop = self.docker.stop(id, Some(STOP_TIMEOUT_SECS));
+        join_all(self.containers.iter().map(|resource| async move {
+            let id = resource.id();
+            let stop = resource.client().stop(id, Some(STOP_TIMEOUT_SECS));
             match tokio::time::timeout(STOP_REQUEST_LIMIT, stop).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
@@ -229,166 +216,29 @@ impl ContainerCleanup<'_> {
                     "Container {id} did not stop within {STOP_REQUEST_LIMIT:?} of the interrupt"
                 ),
             }
-            self.remove(id).await;
+            Self::remove(resource).await;
         }))
         .await;
-        crate::core::network::Network::remove_after_interrupt(self.docker).await;
     }
 
     async fn force_remove(&self) {
-        join_all(self.containers.iter().map(|id| self.remove(id))).await;
-        crate::core::network::Network::remove_after_interrupt(self.docker).await;
+        join_all(self.containers.iter().map(Self::remove)).await;
     }
 
-    async fn remove(&self, id: &str) {
-        match self.docker.rm(id).await {
-            Ok(()) => {}
-            Err(crate::core::client::ClientError::RemoveContainer(
-                bollard::errors::Error::DockerResponseServerError {
-                    status_code: 404, ..
-                },
-            )) => {}
-            Err(error) => {
-                log::error!("Failed to remove container {id} on interrupt: {error}");
-                return;
-            }
+    async fn remove(resource: &Arc<ContainerResource>) {
+        if let Err(error) = resource.remove().await {
+            log::error!(
+                "Failed to remove container {} on interrupt: {error}",
+                resource.id()
+            );
         }
-        #[cfg(feature = "reusable-containers")]
-        crate::core::network::Network::release(self.docker, id).await;
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Watchdog {
-    containers: BTreeSet<String>,
-}
-
-/// Registers a container for observation, starting the watchdog with `docker` on the first call.
-pub(crate) fn register(docker: &Arc<Client>, container_id: String) {
-    WATCHDOG
-        .get_or_init(|| {
-            start(Arc::clone(docker));
-            Mutex::default()
-        })
-        .lock()
-        .expect("failed to access watchdog")
-        .containers
-        .insert(container_id);
-}
-/// Unregisters a container for observation
-pub(crate) fn unregister(container_id: &str) {
-    if let Some(watchdog) = WATCHDOG.get() {
-        watchdog
-            .lock()
-            .expect("failed to access watchdog")
-            .containers
-            .remove(container_id);
-    }
+/// Starts the existing signal watcher once, before startup may commit.
+pub(crate) fn ensure_started() {
+    WATCHDOG.get_or_init(start);
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{sync::OnceLock, time::Duration};
-
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
-        sync::mpsc,
-    };
-
-    use super::ContainerCleanup;
-    use crate::core::{client::Client, env};
-
-    /// nextest kills a test this long after forwarding the interrupt.
-    const NEXTEST_GRACE: Duration = Duration::from_secs(10);
-
-    static DAEMON: OnceLock<String> = OnceLock::new();
-
-    struct FakeDaemonEnv;
-
-    impl env::GetEnvValue for FakeDaemonEnv {
-        fn get_env_value(key: &str) -> Option<String> {
-            match key {
-                "DOCKER_HOST" => DAEMON.get().cloned(),
-                _ => None,
-            }
-        }
-    }
-
-    /// Never answers a stop, like Docker waiting on a container that outlives SIGKILL, and answers every removal.
-    async fn serve(listener: TcpListener, removals: mpsc::UnboundedSender<String>) {
-        loop {
-            let (stream, _) = listener.accept().await.expect("fake daemon accepts");
-            tokio::spawn(answer(stream, removals.clone()));
-        }
-    }
-
-    async fn answer(mut stream: TcpStream, removals: mpsc::UnboundedSender<String>) {
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            let mut byte = [0];
-            if stream.read(&mut byte).await.expect("fake daemon reads") == 0 {
-                return;
-            }
-            head.push(byte[0]);
-        }
-        let head = String::from_utf8(head).expect("request head is UTF-8");
-        if head.starts_with("GET /version ") {
-            let body = r#"{"ApiVersion":"1.45"}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream
-                .write_all(response.as_bytes())
-                .await
-                .expect("fake daemon reports its version");
-            return;
-        }
-        if let Some(target) = head.strip_prefix("DELETE ") {
-            let target = target.split(' ').next().expect("request target");
-            removals
-                .send(target.to_owned())
-                .expect("test awaits removals");
-            stream
-                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
-                .await
-                .expect("fake daemon answers");
-        }
-        std::future::pending::<()>().await;
-    }
-
-    #[tokio::test]
-    async fn removal_goes_ahead_when_the_stop_request_stalls() {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("fake daemon binds");
-        let address = listener.local_addr().expect("fake daemon address");
-        DAEMON
-            .set(format!("tcp://{address}"))
-            .expect("only this test sets the daemon");
-        let (sender, mut removals) = mpsc::unbounded_channel();
-        tokio::spawn(serve(listener, sender));
-
-        let config = env::Config::load::<FakeDaemonEnv>()
-            .await
-            .expect("config loads");
-        let docker = Client::new_with_config(config)
-            .await
-            .expect("client connects");
-        tokio::spawn(async move {
-            ContainerCleanup {
-                docker: &docker,
-                containers: &["stalled".to_owned()],
-            }
-            .stop_and_remove()
-            .await;
-        });
-
-        let target = tokio::time::timeout(NEXTEST_GRACE, removals.recv())
-            .await
-            .expect("removal is requested within nextest's grace period")
-            .expect("fake daemon is running");
-        assert!(target.starts_with("/v1.45/containers/stalled?"), "{target}");
-    }
-}
+mod tests;

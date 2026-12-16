@@ -622,3 +622,44 @@ async fn failed_reusable_start_does_not_retain_managed_networks() -> anyhow::Res
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn independent_parallel_containers_share_one_network_until_the_last_owner(
+) -> anyhow::Result<()> {
+    use futures::future::join_all;
+
+    let name = network_name("parallel-owners");
+    let docker = docker_client_instance().await?;
+    let mut owners = Vec::new();
+    for result in join_all((0..8).map(|_| sleeper().with_network(&name).start())).await {
+        owners.push(result?);
+    }
+    let initial = docker.inspect_network(&name, None).await?.id;
+    let remaining = owners.split_off(4);
+    for result in join_all(owners.into_iter().map(|container| container.rm())).await {
+        result?;
+    }
+    let mut owners = remaining;
+    for result in join_all((0..4).map(|_| sleeper().with_network(&name).start())).await {
+        owners.push(result?);
+    }
+    assert_eq!(
+        docker.inspect_network(&name, None).await?.id,
+        initial,
+        "independent starts must share the original live network"
+    );
+    let last = owners.pop().unwrap();
+    for result in join_all(owners.into_iter().map(|container| container.rm())).await {
+        result?;
+    }
+    assert_eq!(docker.inspect_network(&name, None).await?.id, initial);
+    last.rm().await?;
+    assert!(matches!(
+        docker.inspect_network(&name, None).await,
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404,
+            ..
+        })
+    ));
+    Ok(())
+}

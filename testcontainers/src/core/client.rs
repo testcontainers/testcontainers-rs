@@ -1076,6 +1076,9 @@ fn resolve_registry(descriptor: &str) -> &str {
 }
 
 #[cfg(test)]
+pub(crate) mod test_server;
+
+#[cfg(test)]
 mod tests {
     use bollard::query_parameters::RemoveImageOptions;
     use tokio::io::AsyncWriteExt;

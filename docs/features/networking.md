@@ -81,9 +81,10 @@ their handles are dropped or removed. Successfully initialized reusable containe
 retain their guards independently of handles, including while stopped. Explicit
 `rm()` releases that container's retained guards; a shared network remains until
 its last owner releases it. With `watchdog`, interrupt cleanup also releases the
-guards of removed `CurrentSession` containers, while preserving dependencies of
-`Always` containers. Networks created in an earlier process remain externally
-owned and are not removed automatically.
+guards of removed containers, while preserving dependencies of initialized
+`Always` containers. Independent parallel starts share an existing managed network;
+no single container is designated as the network's owner. Networks created in an
+earlier process remain externally owned and are not removed automatically.
 
 `TESTCONTAINERS_COMMAND=keep` disables automatic cleanup. Explicit `rm()` still
 removes the container, but leaves networks preserved by `keep`. Neither named

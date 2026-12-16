@@ -81,6 +81,14 @@ impl TestcontainersProperties {
 }
 
 impl Config {
+    #[cfg(test)]
+    pub(crate) fn for_test(host: String) -> Self {
+        Self {
+            host: Some(host),
+            ..Self::default()
+        }
+    }
+
     pub(crate) async fn load<E>() -> Result<Self, ConfigurationError>
     where
         E: GetEnvValue,

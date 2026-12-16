@@ -108,6 +108,13 @@ container are preserved.
 Neither the watchdog nor `CurrentSession` installs cleanup on normal process exit.
 They cannot clean up after `SIGKILL`.
 
+Once a handled interrupt starts cleanup, new starts are rejected. A new container
+whose startup has not committed successfully returns an error if cleanup wins
+that ordering; an already initialized `Always` container is preserved.
+
+Cancelling an explicit `rm()` future stops waiting for its result. Its cleanup
+continues on the current runtime, which must remain running until cleanup finishes.
+
 Containers carry `org.testcontainers=true` and
 `org.testcontainers.managed-by=testcontainers` labels for tooling. Reusable
 containers additionally carry a versioned configuration fingerprint. Existing

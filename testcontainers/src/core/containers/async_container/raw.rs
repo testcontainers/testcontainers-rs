@@ -9,9 +9,10 @@ use std::{
 
 use tokio::io::{AsyncBufRead, AsyncReadExt};
 
-use super::{exec, Client};
+use super::exec;
 use crate::{
     core::{
+        client::Client,
         copy::CopyFileFromContainer,
         error::{ContainerMissingInfo, ExecError, Result},
         ports::Ports,

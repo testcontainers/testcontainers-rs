@@ -307,13 +307,19 @@ async fn cancelled_removal_still_removes_container() -> anyhow::Result<()> {
         "stalled consumer must keep removal pending until cancellation"
     );
     let docker = testcontainers::core::client::docker_client_instance().await?;
-    let error = docker.inspect_container(&id, None).await.unwrap_err();
-    assert!(matches!(
-        error,
-        testcontainers::bollard::errors::Error::DockerResponseServerError {
-            status_code: 404,
-            ..
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match docker.inspect_container(&id, None).await {
+                Err(testcontainers::bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404,
+                    ..
+                }) => break,
+                Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                Err(error) => panic!("failed to inspect container during cleanup: {error}"),
+            }
         }
-    ));
+    })
+    .await
+    .expect("owned cleanup must finish after the caller cancels");
     Ok(())
 }
