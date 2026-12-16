@@ -28,6 +28,7 @@ mod image;
 
 pub(crate) mod async_drop;
 pub mod build;
+pub(crate) mod cleanup;
 pub mod client;
 pub(crate) mod containers;
 pub(crate) mod copy;

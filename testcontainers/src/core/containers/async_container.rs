@@ -6,9 +6,9 @@ use super::host::HostPortExposure;
 use crate::{
     core::{
         async_drop,
+        cleanup::CleanupPolicy,
         client::{Client, ClientError},
         copy::CopyFileFromContainer,
-        env,
         error::Result,
         network::Network,
         ContainerState,
@@ -48,8 +48,7 @@ pub struct ContainerAsync<I: Image> {
     log_task: Option<LogConsumerTask>,
     #[cfg(feature = "host-port-exposure")]
     host_port_exposure: Option<HostPortExposure>,
-    #[cfg(feature = "reusable-containers")]
-    reuse: crate::ReuseDirective,
+    cleanup_policy: CleanupPolicy,
 }
 
 impl<I> ContainerAsync<I>
@@ -89,8 +88,8 @@ where
         network: Vec<Arc<Network>>,
         #[cfg(feature = "host-port-exposure")] host_port_exposure: Option<HostPortExposure>,
     ) -> ContainerAsync<I> {
-        #[cfg(feature = "reusable-containers")]
-        let reuse = container_req.reuse();
+        let cleanup_policy =
+            CleanupPolicy::for_request(docker_client.config.command(), &container_req);
 
         let log_consumers = std::mem::take(&mut container_req.log_consumers);
         let mut container = ContainerAsync {
@@ -101,8 +100,7 @@ where
             log_task: None,
             #[cfg(feature = "host-port-exposure")]
             host_port_exposure,
-            #[cfg(feature = "reusable-containers")]
-            reuse,
+            cleanup_policy,
         };
 
         if !log_consumers.is_empty() {
@@ -114,6 +112,20 @@ where
         }
 
         container
+    }
+
+    /// Commit lifecycle policy only after startup and hooks have succeeded.
+    pub(crate) async fn finish_startup(&self) {
+        #[cfg(feature = "reusable-containers")]
+        if self.cleanup_policy.retain_networks() {
+            Network::retain(self.docker_client(), self.id(), &self.network).await;
+        }
+        #[cfg(feature = "watchdog")]
+        if self.cleanup_policy.remove_on_interrupt() {
+            crate::watchdog::register(self.docker_client(), self.id().to_owned());
+        } else {
+            crate::watchdog::unregister(self.id());
+        }
     }
 
     /// Returns a reference to the [`Image`] of this container.
@@ -216,6 +228,9 @@ where
 
         self.cleanup().remove().await?;
 
+        #[cfg(feature = "reusable-containers")]
+        Network::release(self.docker_client(), self.id()).await;
+
         #[cfg(feature = "watchdog")]
         crate::watchdog::unregister(self.id());
 
@@ -284,8 +299,7 @@ where
             &self.host_port_exposure.as_ref().map(|_| true),
         );
 
-        #[cfg(feature = "reusable-containers")]
-        repr.field("reuse", &self.reuse);
+        repr.field("cleanup_policy", &self.cleanup_policy);
 
         repr.finish()
     }
@@ -296,28 +310,13 @@ where
     I: Image,
 {
     fn drop(&mut self) {
-        #[cfg(feature = "reusable-containers")]
-        {
-            use crate::ReuseDirective::{Always, CurrentSession};
-
-            if !self.dropped && matches!(self.reuse, Always | CurrentSession) {
-                log::debug!(
-                    "Declining to reap container marked for reuse: {}",
-                    self.id()
-                );
-
-                return;
-            }
-        }
-
         #[cfg(feature = "host-port-exposure")]
         if let Some(mut exposure) = self.host_port_exposure.take() {
             exposure.shutdown();
         }
 
-        if !self.dropped {
+        if !self.dropped && self.cleanup_policy.remove_on_drop() {
             let id = self.id().to_string();
-            let command = self.docker_client().config.command();
             let mut cleanup = self.cleanup();
             if cleanup.logs.is_some()
                 && tokio::runtime::Handle::current().runtime_flavor()
@@ -331,13 +330,9 @@ where
 
             let drop_task = async move {
                 log::trace!("Drop was called for container {id}, cleaning up");
-                match command {
-                    env::Command::Remove => {
-                        if let Err(e) = cleanup.remove().await {
-                            log::error!("Failed to remove container on drop: {}", e);
-                        }
-                    }
-                    env::Command::Keep => {}
+                if let Err(e) = cleanup.remove().await {
+                    log::error!("Failed to remove container on drop: {e}");
+                    return;
                 }
                 #[cfg(feature = "watchdog")]
                 crate::watchdog::unregister(&id);
@@ -662,7 +657,7 @@ mod tests {
             let container = image.start().await?;
 
             assert!(!container.dropped);
-            assert_eq!(container.reuse, ReuseDirective::Always);
+            assert_eq!(container.cleanup_policy, super::CleanupPolicy::Persistent);
 
             container.id().to_string()
         };

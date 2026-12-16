@@ -424,6 +424,11 @@ where
                 #[cfg(feature = "reusable-containers")]
                 reuse.as_ref().map(|reuse| reuse.coordinator().clone()),
             );
+            #[cfg(feature = "watchdog")]
+            if client.config.command() == env::Command::Remove {
+                crate::watchdog::register(&client, container_id.clone());
+            }
+
             #[cfg(feature = "reusable-containers")]
             if let Some(reuse) = &reuse {
                 reuse.coordinator().begin_initialization(&container_id)?;
@@ -444,11 +449,6 @@ where
             #[cfg(not(feature = "reusable-containers"))]
             for source in container_req.copy_to_sources().collect::<Vec<_>>() {
                 client.copy_to_container(&container_id, source).await?;
-            }
-
-            #[cfg(feature = "watchdog")]
-            if client.config.command() == env::Command::Remove {
-                crate::watchdog::register(&client, container_id.clone());
             }
 
             let startup_timeout = container_req
@@ -486,6 +486,7 @@ where
                 if let Some(reuse) = &reuse {
                     reuse.coordinator().clear_initialization(container.id())?;
                 }
+                container.finish_startup().await;
                 guard.disarm();
 
                 Ok(container)

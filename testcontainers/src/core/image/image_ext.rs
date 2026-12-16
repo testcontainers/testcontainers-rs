@@ -27,10 +27,14 @@ pub enum ReuseDirective {
     #[default]
     Never,
     /// Reuses matching containers, including ones created by earlier processes.
+    /// Successful containers and their managed networks survive handle drop and
+    /// watchdog interrupts. Failed initial startup still attempts cleanup.
     Always,
     /// Reuses matching containers only within this process.
     ///
     /// Separate test binaries or test-runner processes have separate sessions.
+    /// The optional watchdog removes these containers on process interruptions,
+    /// even after their handles are dropped. Normal process exit does not clean up.
     CurrentSession,
 }
 

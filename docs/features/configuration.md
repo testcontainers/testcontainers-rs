@@ -97,7 +97,16 @@ to stop containers gracefully and then removes them; a second interrupt skips
 waiting for graceful stops and force-removes them. A stop request is bounded to
 seven seconds per container, rather than imposing a deadline on all cleanup.
 Windows console close starts force removal immediately because the OS limits
-handler time. `keep` disables watchdog registration.
+handler time. Successfully initialized `Always` containers are preserved;
+`CurrentSession` containers remain eligible for interrupt cleanup even after their
+handles are dropped. Newly created containers remain eligible during startup,
+including `Always` containers, until initialization succeeds. `keep` disables
+watchdog registration. When removing a reusable container, watchdog cleanup also
+releases its library-managed networks; networks still needed by another reusable
+container are preserved.
+
+Neither the watchdog nor `CurrentSession` installs cleanup on normal process exit.
+They cannot clean up after `SIGKILL`.
 
 Containers carry `org.testcontainers=true` and
 `org.testcontainers.managed-by=testcontainers` labels for tooling. Reusable

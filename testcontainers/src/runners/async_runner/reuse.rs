@@ -203,14 +203,16 @@ impl ExistingContainer<'_> {
                     }
                     self.coordinator.clear_initialization(&self.id)?;
                 }
-                Ok(ContainerAsync::construct(
+                let container = ContainerAsync::construct(
                     self.id,
                     client,
                     request,
                     networks,
                     #[cfg(feature = "host-port-exposure")]
                     host_port_exposure,
-                ))
+                );
+                container.finish_startup().await;
+                Ok(container)
             })
             .await?
     }

@@ -76,9 +76,18 @@ works with Docker versions that accept only one endpoint in the create request.
 Failures during connection, copying, Docker startup, readiness, or initial startup
 hooks remove the created container. This includes reusable containers whose
 initial setup fails or is cancelled; only successfully initialized containers are
-kept for reuse. Managed network guards are
-released when their handles are dropped. `TESTCONTAINERS_COMMAND=keep` disables
-automatic cleanup; explicit `rm()` still removes the container.
+kept for reuse. For ordinary containers, managed network guards are released when
+their handles are dropped or removed. Successfully initialized reusable containers
+retain their guards independently of handles, including while stopped. Explicit
+`rm()` releases that container's retained guards; a shared network remains until
+its last owner releases it. With `watchdog`, interrupt cleanup also releases the
+guards of removed `CurrentSession` containers, while preserving dependencies of
+`Always` containers. Networks created in an earlier process remain externally
+owned and are not removed automatically.
+
+`TESTCONTAINERS_COMMAND=keep` disables automatic cleanup. Explicit `rm()` still
+removes the container, but leaves networks preserved by `keep`. Neither named
+volumes supplied by the user nor bind mounts become library-owned.
 
 For `host-port-exposure`, the SSH sidecar uses the first configured network; the
 application can have additional attachments. The existing restrictions on host

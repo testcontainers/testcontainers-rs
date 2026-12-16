@@ -232,16 +232,29 @@ impl ContainerCleanup<'_> {
             self.remove(id).await;
         }))
         .await;
+        crate::core::network::Network::remove_after_interrupt(self.docker).await;
     }
 
     async fn force_remove(&self) {
         join_all(self.containers.iter().map(|id| self.remove(id))).await;
+        crate::core::network::Network::remove_after_interrupt(self.docker).await;
     }
 
     async fn remove(&self, id: &str) {
-        if let Err(error) = self.docker.rm(id).await {
-            log::error!("Failed to remove container {id} on interrupt: {error}");
+        match self.docker.rm(id).await {
+            Ok(()) => {}
+            Err(crate::core::client::ClientError::RemoveContainer(
+                bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                },
+            )) => {}
+            Err(error) => {
+                log::error!("Failed to remove container {id} on interrupt: {error}");
+                return;
+            }
         }
+        #[cfg(feature = "reusable-containers")]
+        crate::core::network::Network::release(self.docker, id).await;
     }
 }
 

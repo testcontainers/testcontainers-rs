@@ -500,3 +500,125 @@ async fn selecting_a_secondary_attachment_preserves_its_aliases() -> anyhow::Res
     container.rm().await?;
     Ok(())
 }
+
+#[cfg(feature = "reusable-containers")]
+#[tokio::test]
+async fn reusable_networks_survive_stopped_handle_drop_and_are_released_by_rm() -> anyhow::Result<()>
+{
+    use testcontainers::ReuseDirective;
+
+    let docker = docker_client_instance().await?;
+    for directive in [ReuseDirective::CurrentSession, ReuseDirective::Always] {
+        let a = network_name("retained-a");
+        let b = network_name("retained-b");
+        let request = || sleeper().with_networks([&a, &b]).with_reuse(directive);
+        let container = request().start().await?;
+        let id = container.id().to_owned();
+        container.stop().await?;
+        drop(container);
+
+        let preserved = docker.inspect_network(&a, None).await.is_ok()
+            && docker.inspect_network(&b, None).await.is_ok();
+        let restarted = request().start().await;
+        let same_container = match restarted {
+            Ok(container) => {
+                let same = container.id() == id && container.is_running().await?;
+                container.rm().await?;
+                same
+            }
+            Err(error) => {
+                docker.remove_container(&id, None).await?;
+                for network in [&a, &b] {
+                    let _ = docker.remove_network(network).await;
+                }
+                return Err(error.into());
+            }
+        };
+        assert!(
+            preserved,
+            "stopped reusable containers still need their networks"
+        );
+        assert!(same_container);
+        for network in [&a, &b] {
+            assert!(matches!(
+                docker.inspect_network(network, None).await,
+                Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404,
+                    ..
+                })
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "reusable-containers")]
+#[tokio::test]
+async fn shared_network_is_retained_until_the_last_reusable_container_is_removed(
+) -> anyhow::Result<()> {
+    use testcontainers::ReuseDirective;
+
+    let name = network_name("mixed-lifetime");
+    let ordinary = sleeper().with_network(&name).start().await?;
+    let first_request = || {
+        sleeper()
+            .with_network(&name)
+            .with_reuse(ReuseDirective::Always)
+    };
+    let second_request = || {
+        sleeper()
+            .with_network(&name)
+            .with_reuse(ReuseDirective::CurrentSession)
+    };
+    let first = first_request().start().await?;
+    let second = second_request().start().await?;
+    first.stop().await?;
+    second.stop().await?;
+    drop(first);
+    drop(second);
+    ordinary.rm().await?;
+    let docker = docker_client_instance().await?;
+    assert!(docker.inspect_network(&name, None).await.is_ok());
+
+    first_request().start().await?.rm().await?;
+    assert!(docker.inspect_network(&name, None).await.is_ok());
+    second_request().start().await?.rm().await?;
+    assert!(matches!(
+        docker.inspect_network(&name, None).await,
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[cfg(feature = "reusable-containers")]
+#[tokio::test]
+async fn failed_reusable_start_does_not_retain_managed_networks() -> anyhow::Result<()> {
+    use std::time::Duration;
+
+    use testcontainers::{core::WaitFor, ReuseDirective};
+
+    let docker = docker_client_instance().await?;
+    for directive in [ReuseDirective::CurrentSession, ReuseDirective::Always] {
+        let name = network_name("failed-reusable");
+        let result = GenericImage::new("alpine", "3")
+            .with_wait_for(WaitFor::message_on_stdout("never printed"))
+            .with_cmd(["sleep", "120"])
+            .with_network(&name)
+            .with_reuse(directive)
+            .with_startup_timeout(Duration::from_millis(500))
+            .start()
+            .await;
+        assert!(result.is_err());
+        assert!(matches!(
+            docker.inspect_network(&name, None).await,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })
+        ));
+    }
+    Ok(())
+}

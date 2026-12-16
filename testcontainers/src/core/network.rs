@@ -254,11 +254,18 @@ impl NetworkAttachments {
     }
 }
 
-pub(crate) static CREATED_NETWORKS: OnceLock<Mutex<HashMap<String, Weak<Network>>>> =
-    OnceLock::new();
+#[derive(Default)]
+struct NetworkRegistry {
+    created: HashMap<(String, String), Weak<Network>>,
+    // A successful reusable container owns these guards even without a handle.
+    #[cfg(feature = "reusable-containers")]
+    retained: HashMap<(String, String), Vec<Arc<Network>>>,
+}
 
-fn created_networks() -> &'static Mutex<HashMap<String, Weak<Network>>> {
-    CREATED_NETWORKS.get_or_init(|| Mutex::new(HashMap::new()))
+static NETWORKS: OnceLock<Mutex<NetworkRegistry>> = OnceLock::new();
+
+fn networks() -> &'static Mutex<NetworkRegistry> {
+    NETWORKS.get_or_init(|| Mutex::new(NetworkRegistry::default()))
 }
 
 pub(crate) struct Network {
@@ -268,13 +275,75 @@ pub(crate) struct Network {
 }
 
 impl Network {
+    #[cfg(feature = "reusable-containers")]
+    pub(crate) async fn retain(client: &Client, container: &str, guards: &[Arc<Self>]) {
+        if guards.is_empty() {
+            return;
+        }
+        networks()
+            .lock()
+            .await
+            .retained
+            .entry((
+                client.config.docker_host().into_owned(),
+                container.to_owned(),
+            ))
+            .or_insert_with(|| guards.to_vec());
+    }
+
+    #[cfg(feature = "reusable-containers")]
+    pub(crate) async fn release(client: &Client, container: &str) {
+        let guards = networks().lock().await.retained.remove(&(
+            client.config.docker_host().into_owned(),
+            container.to_owned(),
+        ));
+        // Drop guards outside the registry lock: network cleanup takes it too.
+        drop(guards);
+    }
+
+    /// Interrupt cleanup cannot rely on handle destructors: signal termination
+    /// skips them. Preserve networks still retained by surviving reusable owners.
+    #[cfg(feature = "watchdog")]
+    pub(crate) async fn remove_after_interrupt(client: &Client) {
+        let candidates: Vec<_> = {
+            let registry = networks().lock().await;
+            registry
+                .created
+                .iter()
+                .filter(|((host, _), _)| host == client.config.docker_host().as_ref())
+                .filter_map(|(_, weak)| weak.upgrade())
+                .filter(|_network| {
+                    #[cfg(feature = "reusable-containers")]
+                    {
+                        !registry
+                            .retained
+                            .values()
+                            .flatten()
+                            .any(|retained| Arc::ptr_eq(retained, _network))
+                    }
+                    #[cfg(not(feature = "reusable-containers"))]
+                    true
+                })
+                .collect()
+        };
+        for network in candidates {
+            if let Err(error) = client.remove_network(&network.id).await {
+                log::error!(
+                    "Failed to remove network {} on interrupt: {error}",
+                    network.name
+                );
+            }
+        }
+    }
+
     pub(crate) async fn new(
         name: impl Into<String>,
         client: Arc<Client>,
     ) -> Result<Option<Arc<Self>>, ClientError> {
         let name = name.into();
-        let mut guard = created_networks().lock().await;
-        let network = if let Some(network) = guard.get(&name).and_then(Weak::upgrade) {
+        let key = (client.config.docker_host().into_owned(), name.clone());
+        let mut guard = networks().lock().await;
+        let network = if let Some(network) = guard.created.get(&key).and_then(Weak::upgrade) {
             network
         } else {
             if client.network_exists(&name).await? {
@@ -290,7 +359,7 @@ impl Network {
                 client,
             });
 
-            guard.insert(name, Arc::downgrade(&created));
+            guard.created.insert(key, Arc::downgrade(&created));
 
             created
         };
@@ -304,22 +373,25 @@ impl Drop for Network {
         if self.client.config.command() == env::Command::Remove {
             let client = self.client.clone();
             let name = self.name.clone();
+            let id = self.id.clone();
+            let key = (client.config.docker_host().into_owned(), name.clone());
 
             let drop_task = async move {
                 log::trace!("Drop was called for network {name}, cleaning up");
-                let mut guard = created_networks().lock().await;
+                let mut guard = networks().lock().await;
 
                 // check the strong count under the lock to avoid any possible race-conditions.
                 let is_network_in_use = guard
-                    .get(&name)
+                    .created
+                    .get(&key)
                     .filter(|weak| weak.strong_count() > 0)
                     .is_some();
 
                 if is_network_in_use {
                     log::trace!("Network {name} was not dropped because it is still in use");
                 } else {
-                    guard.remove(&name);
-                    match client.remove_network(&name).await {
+                    guard.created.remove(&key);
+                    match client.remove_network(&id).await {
                         Ok(_) => {
                             log::trace!("Network {name} was successfully dropped");
                         }
