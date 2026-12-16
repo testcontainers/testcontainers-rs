@@ -20,6 +20,7 @@ enum Startup {
 struct Entry {
     resource: Arc<ContainerResource>,
     startup: Startup,
+    removal_requested: bool,
 }
 
 #[derive(Default)]
@@ -84,9 +85,21 @@ pub(crate) fn register(resource: Arc<ContainerResource>, ready: bool) {
     } else {
         Startup::Starting
     };
-    let previous = Registry::lock()
-        .entries
-        .insert(resource.key().clone(), Entry { resource, startup });
+    let previous = {
+        let mut registry = Registry::lock();
+        let removal_requested = registry
+            .entries
+            .get(resource.key())
+            .is_some_and(|entry| entry.removal_requested);
+        registry.entries.insert(
+            resource.key().clone(),
+            Entry {
+                resource,
+                startup,
+                removal_requested,
+            },
+        )
+    };
     drop(previous);
     changed();
 }
@@ -109,6 +122,14 @@ pub(crate) fn commit(resource: &ContainerResource) -> Result<()> {
     Ok(())
 }
 
+/// Record accepted explicit removal before its asynchronous task is spawned.
+pub(crate) fn request_removal(resource: &ContainerResource) {
+    if let Some(entry) = Registry::lock().entries.get_mut(resource.key()) {
+        entry.removal_requested = true;
+    }
+    changed();
+}
+
 pub(crate) fn unregister(key: &ContainerKey) {
     // Resource metadata has no I/O in Drop; leases have already settled.
     let removed = Registry::lock().entries.remove(key);
@@ -127,7 +148,7 @@ pub(super) fn snapshot() -> (Vec<Arc<ContainerResource>>, usize) {
         .entries
         .values()
         .filter(|entry| {
-            entry.resource.cleanup_pending()
+            entry.removal_requested
                 || match entry.startup {
                     Startup::Starting => entry.resource.policy().remove_on_failed_start(),
                     Startup::Ready => entry.resource.policy().remove_on_interrupt(),

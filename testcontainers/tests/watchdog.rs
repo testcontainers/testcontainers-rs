@@ -340,78 +340,94 @@ async fn check_interrupt_policy(keep: bool, keep_handles: bool) {
         .kill_on_drop(true)
         .spawn()
         .expect("child starts");
-    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
-    tokio::time::timeout(STARTUP_LIMIT, async {
-        while let Some(line) = lines.next_line().await.expect("child stdout") {
-            if line == format!("READY {label}") {
-                return;
+    use futures::FutureExt;
+    let result = std::panic::AssertUnwindSafe(async {
+        let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+        tokio::time::timeout(STARTUP_LIMIT, async {
+            while let Some(line) = lines.next_line().await.expect("child stdout") {
+                if line == format!("READY {label}") {
+                    return;
+                }
             }
-        }
-        panic!("child exited before becoming ready");
-    })
-    .await
-    .expect("child becomes ready");
-    let docker = docker_client_instance().await.expect("Docker");
-    interrupt(&child);
-    let status = tokio::time::timeout(EXIT_LIMIT, child.wait())
+            panic!("child exited before becoming ready");
+        })
         .await
-        .expect("child exits after interrupt")
-        .expect("exit status");
-    let leftovers = labelled(&label).await;
-    let mut policies = Vec::new();
-    let mut can_restart = true;
-    for id in &leftovers {
-        let inspected = docker
-            .inspect_container(id, None)
+        .expect("child becomes ready");
+        let docker = docker_client_instance().await.expect("Docker");
+        interrupt(&child);
+        let status = tokio::time::timeout(EXIT_LIMIT, child.wait())
             .await
-            .expect("inspect leftover");
-        policies.push(
-            inspected
-                .config
-                .and_then(|config| config.labels)
-                .and_then(|labels| labels.get("cleanup-policy").cloned()),
+            .expect("child exits after interrupt")
+            .expect("exit status");
+        let leftovers = labelled(&label).await;
+        let mut policies = Vec::new();
+        let mut can_restart = true;
+        for id in &leftovers {
+            let inspected = docker
+                .inspect_container(id, None)
+                .await
+                .expect("inspect leftover");
+            policies.push(
+                inspected
+                    .config
+                    .and_then(|config| config.labels)
+                    .and_then(|labels| labels.get("cleanup-policy").cloned()),
+            );
+            can_restart &= docker.start_container(id, None).await.is_ok();
+        }
+        let shared = format!("{label}-shared");
+        let session = format!("{label}-session");
+        let shared_preserved = docker.inspect_network(&shared, None).await.is_ok();
+        let session_removed = matches!(
+            docker.inspect_network(&session, None).await,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })
         );
-        can_restart &= docker.start_container(id, None).await.is_ok();
+        let ordinary_network = format!("{label}-ordinary");
+        let ordinary_removed = matches!(
+            docker.inspect_network(&ordinary_network, None).await,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })
+        );
+        assert_eq!(status.signal(), Some(SIGINT));
+        policies.sort();
+        let expected = if keep {
+            vec![
+                Some("always".to_owned()),
+                Some("current-session".to_owned()),
+            ]
+        } else {
+            vec![Some("always".to_owned())]
+        };
+        assert_eq!(policies, expected);
+        assert!(shared_preserved);
+        assert_eq!(session_removed, !keep);
+        assert_eq!(ordinary_removed, !keep);
+        assert!(
+            can_restart,
+            "preserved container must still have its network"
+        );
+    })
+    .catch_unwind()
+    .await;
+    if child.try_wait().ok().flatten().is_none() {
+        let _ = child.kill().await;
     }
+    let _ = child.wait().await;
+    let docker = docker_client_instance().await.expect("Docker for teardown");
+    let ordinary_network = format!("{label}-ordinary");
     let shared = format!("{label}-shared");
     let session = format!("{label}-session");
-    let shared_preserved = docker.inspect_network(&shared, None).await.is_ok();
-    let session_removed = matches!(
-        docker.inspect_network(&session, None).await,
-        Err(bollard::errors::Error::DockerResponseServerError {
-            status_code: 404,
-            ..
-        })
-    );
-    let ordinary_network = format!("{label}-ordinary");
-    let ordinary_removed = matches!(
-        docker.inspect_network(&ordinary_network, None).await,
-        Err(bollard::errors::Error::DockerResponseServerError {
-            status_code: 404,
-            ..
-        })
-    );
     remove_labelled(&label).await;
     let _ = docker.remove_network(&ordinary_network).await;
     let _ = docker.remove_network(&shared).await;
     let _ = docker.remove_network(&session).await;
 
-    assert_eq!(status.signal(), Some(SIGINT));
-    policies.sort();
-    let expected = if keep {
-        vec![
-            Some("always".to_owned()),
-            Some("current-session".to_owned()),
-        ]
-    } else {
-        vec![Some("always".to_owned())]
-    };
-    assert_eq!(policies, expected);
-    assert!(shared_preserved);
-    assert_eq!(session_removed, !keep);
-    assert_eq!(ordinary_removed, !keep);
-    assert!(
-        can_restart,
-        "preserved container must still have its network"
-    );
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
 }

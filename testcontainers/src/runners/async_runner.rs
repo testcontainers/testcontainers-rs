@@ -25,6 +25,7 @@ use crate::{
         client::{Client, ClientError},
         error::Result,
         mounts::{AccessMode, Mount, MountType},
+        network::NetworkLease,
         CgroupnsMode, ContainerState,
     },
     ContainerAsync, ContainerRequest, Image,
@@ -35,6 +36,46 @@ mod reuse;
 mod startup;
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Owns networks acquired before Docker returns a container ID. Cleanup belongs
+/// to startup orchestration; the lease and shared metadata have passive drops.
+#[derive(Default)]
+struct NetworkPreparation {
+    networks: Vec<Arc<NetworkLease>>,
+}
+
+impl NetworkPreparation {
+    fn take(&mut self) -> Vec<Arc<NetworkLease>> {
+        std::mem::take(&mut self.networks)
+    }
+}
+
+impl Drop for NetworkPreparation {
+    fn drop(&mut self) {
+        let networks = self.take();
+        if networks.is_empty() {
+            return;
+        }
+        let runtime = tokio::runtime::Handle::current();
+        async_drop::async_drop(async move {
+            for network in networks {
+                match network.try_release().await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // Waiting here could block the caller runtime that owns
+                        // the gate. Retain the lease until that runtime resumes.
+                        runtime.spawn(async move {
+                            if let Err(error) = network.release().await {
+                                log::error!("Failed to release a prepared network: {error}");
+                            }
+                        });
+                    }
+                    Err(error) => log::error!("Failed to clean up a prepared network: {error}"),
+                }
+            }
+        });
+    }
+}
 
 /// Removes a created container on drop, unless disarmed.
 ///
@@ -82,7 +123,16 @@ impl Drop for CreatedContainerGuard {
 
         async_drop::async_drop(async move {
             log::trace!("Container {id} did not finish startup, cleaning up");
-            match resource.remove().await {
+            let result = resource.remove().await;
+            #[cfg(feature = "reusable-containers")]
+            if !resource.container_present() {
+                crate::core::reuse::ReusableResources::forget(&resource);
+            }
+            #[cfg(feature = "watchdog")]
+            if resource.ownership_released() {
+                crate::watchdog::unregister(resource.key());
+            }
+            match result {
                 // a container that is still there stays registered, so that the watchdog
                 // can still remove it on a termination signal
                 Ok(()) =>
@@ -378,9 +428,10 @@ where
         let reuse_deadline: Option<StartupDeadline> = None;
 
         let create = async {
-            let network = container_req
+            let mut prepared = NetworkPreparation::default();
+            container_req
                 .networks
-                .resolve(&client, primary_network.as_deref())
+                .resolve_into(&client, primary_network.as_deref(), &mut prepared.networks)
                 .await?;
 
             // create the container with options
@@ -405,12 +456,18 @@ where
             }?;
 
             // removes the container again if starting it fails or times out
-            let resource = ContainerResource::created(
+            let resource = ContainerResource::new(
                 container_id.clone(),
                 client.clone(),
                 cleanup_policy,
-                network,
+                prepared.take(),
             );
+            #[cfg(feature = "reusable-containers")]
+            if let Some(reuse) = &reuse {
+                reuse.retain(resource.clone());
+            }
+            #[cfg(feature = "watchdog")]
+            crate::watchdog::register(resource.clone(), false);
             let mut guard = CreatedContainerGuard::new(
                 resource.clone(),
                 #[cfg(feature = "reusable-containers")]

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     test_support::{Response, TestDocker},
-    GenericImage,
+    GenericImage, TestcontainersError,
 };
 
 #[test]
@@ -82,7 +82,7 @@ async fn failed_removal_preserves_ownership_and_can_be_retried() {
         .await
         .unwrap()
         .unwrap();
-    let resource = ContainerResource::created(
+    let resource = ContainerResource::new(
         "retry".to_owned(),
         docker.client.clone(),
         CleanupPolicy::OnDrop,
@@ -96,10 +96,7 @@ async fn failed_removal_preserves_ownership_and_can_be_retried() {
         "failed removal must retain dependencies"
     );
     resource.remove().await.unwrap();
-    assert!(matches!(
-        *resource.state.lock().unwrap(),
-        RemovalState::Complete
-    ));
+    assert!(resource.ownership_released());
     assert_eq!(deletes.load(Ordering::SeqCst), 2);
     assert_eq!(networks.load(Ordering::SeqCst), 1);
 }
@@ -167,7 +164,7 @@ async fn cancelling_rm_waiter_does_not_cancel_owned_cleanup() {
             .await
             .unwrap()
             .unwrap();
-        let resource = ContainerResource::created(
+        let resource = ContainerResource::new(
             "cancel".to_owned(),
             docker.client.clone(),
             CleanupPolicy::Persistent,
@@ -189,7 +186,7 @@ async fn cancelling_rm_waiter_does_not_cancel_owned_cleanup() {
                 .await
                 .unwrap();
             assert!(
-                matches!(*resource.state.lock().unwrap(), RemovalState::Networks(_)),
+                !resource.container_present(),
                 "confirmed removal must reconcile ownership before any network await"
             );
         }
@@ -208,10 +205,7 @@ async fn cancelling_rm_waiter_does_not_cancel_owned_cleanup() {
             .unwrap();
         assert_eq!(deletes.load(Ordering::SeqCst), 1);
         assert_eq!(network_deletes.load(Ordering::SeqCst), 1);
-        assert!(matches!(
-            *resource.state.lock().unwrap(),
-            RemovalState::Complete
-        ));
+        assert!(resource.ownership_released());
     }
 }
 
@@ -253,7 +247,7 @@ async fn explicit_rm_preserves_docker_errors_drop_retry_and_borrowed_images() {
     })
     .await;
     let name = "borrowed".to_owned();
-    let resource = ContainerResource::created(
+    let resource = ContainerResource::new(
         "typed-error".to_owned(),
         docker.client.clone(),
         CleanupPolicy::OnDrop,
@@ -276,36 +270,29 @@ async fn explicit_rm_preserves_docker_errors_drop_retry_and_borrowed_images() {
         ))
     ));
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    assert!(matches!(
-        *resource.state.lock().unwrap(),
-        RemovalState::Complete
-    ));
+    assert!(resource.ownership_released());
 }
 
 #[cfg(feature = "reusable-containers")]
 #[tokio::test]
-async fn a_deleted_reuse_candidate_never_creates_or_retains_a_network() {
-    use crate::core::network::{NetworkAttachment, NetworkAttachments};
+async fn a_removed_resource_cannot_be_acquired_again() {
     let docker = TestDocker::new(|request| async move {
-        assert!(request.path.contains("/containers/deleted/json"));
-        Response::new(404, r#"{"message":"no such container"}"#)
+        assert_eq!(request.method, "DELETE");
+        Response::new(204, "")
     })
     .await;
-    let mut networks = NetworkAttachments::default();
-    networks.add(NetworkAttachment::new("must-not-be-created"));
-    assert!(ContainerResource::existing(
-        "deleted",
-        &docker.client,
+    let resource = ContainerResource::new(
+        "removed".to_owned(),
+        docker.client.clone(),
         CleanupPolicy::Persistent,
-        &networks,
-        Some("must-not-be-created")
-    )
-    .await
-    .is_err());
+        vec![],
+    );
+    resource.remove().await.unwrap();
+    assert!(resource.acquire().await.is_err());
 }
 
 #[tokio::test]
-async fn a_network_failure_remains_pending_and_retry_skips_container_deletion() {
+async fn a_failed_network_attempt_does_not_retry_from_resource_cleanup() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::core::network::NetworkLease;
@@ -341,20 +328,17 @@ async fn a_network_failure_remains_pending_and_retry_skips_container_deletion() 
         .await
         .unwrap()
         .unwrap();
-    let resource = ContainerResource::created(
+    let resource = ContainerResource::new(
         "network-retry".to_owned(),
         docker.client.clone(),
         CleanupPolicy::OnDrop,
         vec![Arc::new(lease)],
     );
     assert!(resource.remove().await.is_err());
-    assert!(matches!(
-        *resource.state.lock().unwrap(),
-        RemovalState::Networks(_)
-    ));
+    assert!(resource.ownership_released());
     resource.remove().await.unwrap();
     assert_eq!(containers.load(Ordering::SeqCst), 1);
-    assert_eq!(networks.load(Ordering::SeqCst), 2);
+    assert_eq!(networks.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

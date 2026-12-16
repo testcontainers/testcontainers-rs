@@ -715,14 +715,189 @@ async fn reusable_modifier_owns_the_effective_network_and_does_not_create_unused
         );
         assert!(same);
         if managed_primary {
-            assert!(matches!(
-                docker.inspect_network(&effective, None).await,
-                Err(bollard::errors::Error::DockerResponseServerError {
-                    status_code: 404,
-                    ..
-                })
-            ));
+            let remaining = docker.inspect_network(&effective, None).await;
+            let keep = std::env::var("TESTCONTAINERS_COMMAND").is_ok_and(|value| value == "keep");
+            if keep {
+                docker.remove_network(&effective).await?;
+                assert!(remaining.is_ok());
+            } else {
+                assert!(matches!(
+                    remaining,
+                    Err(bollard::errors::Error::DockerResponseServerError {
+                        status_code: 404,
+                        ..
+                    })
+                ));
+            }
         }
     }
+    Ok(())
+}
+
+#[cfg(feature = "reusable-containers")]
+#[tokio::test]
+async fn reusable_network_selected_by_full_id() -> anyhow::Result<()> {
+    use testcontainers::ReuseDirective;
+    let docker = docker_client_instance().await?;
+    let name = network_name("primary-id");
+    let network = docker
+        .create_network(bollard::models::NetworkCreateRequest {
+            name,
+            ..Default::default()
+        })
+        .await?;
+    let request = || {
+        let id = network.id.clone();
+        sleeper()
+            .with_reuse(ReuseDirective::Always)
+            .with_host_config_modifier(move |host| host.network_mode = Some(id.clone()))
+    };
+    let result = async {
+        let first = request().start().await?;
+        let id = first.id().to_owned();
+        let acquired = request().start().await;
+        first.rm().await?;
+        let acquired = acquired?;
+        assert_eq!(acquired.id(), id);
+        acquired.rm().await?;
+        anyhow::Ok(())
+    }
+    .await;
+    docker.remove_network(&network.id).await?;
+    result
+}
+
+#[cfg(feature = "reusable-containers")]
+#[tokio::test]
+async fn externally_removed_reusable_container_releases_old_network_ownership() -> anyhow::Result<()>
+{
+    use testcontainers::ReuseDirective;
+    let docker = docker_client_instance().await?;
+    let name = network_name("removed-reusable");
+    let request = || {
+        sleeper()
+            .with_network(&name)
+            .with_reuse(ReuseDirective::Always)
+    };
+    let first = request().start().await?;
+    let old_id = first.id().to_owned();
+    drop(first);
+    docker
+        .remove_container(
+            &old_id,
+            Some(bollard::query_parameters::RemoveContainerOptions {
+                force: true,
+                ..Default::default()
+            }),
+        )
+        .await?;
+    let replacement = request().start().await?;
+    assert_ne!(replacement.id(), old_id);
+    replacement.rm().await?;
+    let remaining = docker.inspect_network(&name, None).await;
+    if remaining.is_ok() {
+        docker.remove_network(&name).await?;
+    }
+    if std::env::var("TESTCONTAINERS_COMMAND").is_ok_and(|value| value == "keep") {
+        assert!(remaining.is_ok());
+    } else {
+        assert!(matches!(
+            remaining,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "reusable-containers")]
+#[tokio::test]
+async fn externally_renamed_reusable_container_keeps_its_network_ownership() -> anyhow::Result<()> {
+    use testcontainers::ReuseDirective;
+    let docker = docker_client_instance().await?;
+    let name = network_name("renamed-reusable");
+    let request = || {
+        sleeper()
+            .with_network(&name)
+            .with_reuse(ReuseDirective::Always)
+    };
+    let first = request().start().await?;
+    docker
+        .rename_container(
+            first.id(),
+            bollard::query_parameters::RenameContainerOptions {
+                name: network_name("renamed-container"),
+            },
+        )
+        .await?;
+    // Keep it stopped: Docker itself does not protect the attachment from network deletion.
+    first.stop().await?;
+    let replacement = request().start().await?;
+    assert_ne!(first.id(), replacement.id());
+    replacement.rm().await?;
+    let retained = docker.inspect_network(&name, None).await.is_ok();
+    first.rm().await?;
+    if docker.inspect_network(&name, None).await.is_ok() {
+        docker.remove_network(&name).await?;
+    }
+    assert!(
+        retained,
+        "a renamed but existing container still owns its network"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_network_consumer_does_not_poison_subsequent_starts() -> anyhow::Result<()> {
+    let docker = docker_client_instance().await?;
+    let name = network_name("foreign-consumer");
+    let owner = sleeper().with_network(&name).start().await?;
+    let foreign = docker
+        .create_container(
+            None::<bollard::query_parameters::CreateContainerOptions>,
+            bollard::models::ContainerCreateBody {
+                image: Some("alpine:3".to_owned()),
+                cmd: Some(vec!["sleep".to_owned(), "3600".to_owned()]),
+                host_config: Some(bollard::models::HostConfig {
+                    network_mode: Some(name.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+    docker.start_container(&foreign.id, None).await?;
+    let removal = owner.rm().await;
+    let result = sleeper().with_network(&name).start().await;
+    if let Ok(container) = &result {
+        assert!(container.is_running().await?);
+    }
+    docker
+        .remove_container(
+            &foreign.id,
+            Some(bollard::query_parameters::RemoveContainerOptions {
+                force: true,
+                ..Default::default()
+            }),
+        )
+        .await?;
+    let result = match result {
+        Ok(container) => container.rm().await,
+        Err(error) => Err(error),
+    };
+    if docker.inspect_network(&name, None).await.is_ok() {
+        docker.remove_network(&name).await?;
+    }
+    if std::env::var("TESTCONTAINERS_COMMAND").is_ok_and(|value| value == "keep") {
+        assert!(removal.is_ok());
+    } else {
+        assert!(
+            removal.is_err(),
+            "Docker rejects removal while the external consumer is attached"
+        );
+    }
+    result?;
     Ok(())
 }

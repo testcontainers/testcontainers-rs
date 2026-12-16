@@ -8,7 +8,7 @@ use std::{
 
 use tokio::sync::{mpsc, Notify, Semaphore};
 
-use super::ContainerCleanup;
+use super::CleanupAttempt;
 use crate::{
     core::{
         cleanup::{CleanupPolicy, ContainerResource},
@@ -16,6 +16,28 @@ use crate::{
     },
     test_support::{Response, TestDocker},
 };
+
+async fn stop_and_remove(containers: &[Arc<ContainerResource>]) {
+    futures::future::join_all(containers.iter().map(|resource| async move {
+        let attempt = CleanupAttempt {
+            resource: resource.clone(),
+        };
+        attempt.stop().await;
+        attempt.remove().await;
+    }))
+    .await;
+}
+
+async fn force_remove(containers: &[Arc<ContainerResource>]) {
+    futures::future::join_all(containers.iter().map(|resource| async move {
+        CleanupAttempt {
+            resource: resource.clone(),
+        }
+        .remove()
+        .await;
+    }))
+    .await;
+}
 
 #[tokio::test]
 async fn removal_goes_ahead_when_the_stop_request_stalls() {
@@ -32,18 +54,14 @@ async fn removal_goes_ahead_when_the_stop_request_stalls() {
         }
     })
     .await;
-    let resource = ContainerResource::created(
+    let resource = ContainerResource::new(
         "stalled".to_owned(),
         docker.client.clone(),
         CleanupPolicy::OnDrop,
         Vec::new(),
     );
     let cleanup = tokio::spawn(async move {
-        ContainerCleanup {
-            containers: &[resource],
-        }
-        .stop_and_remove()
-        .await;
+        stop_and_remove(&[resource]).await;
     });
     let target = tokio::time::timeout(Duration::from_secs(10), removals.recv())
         .await
@@ -104,13 +122,13 @@ async fn slow_network_cleanup_keeps_interrupt_escalation_pollable() {
         .await
         .unwrap()
         .unwrap();
-    let fast = ContainerResource::created(
+    let fast = ContainerResource::new(
         "fast".to_owned(),
         docker.client.clone(),
         CleanupPolicy::OnDrop,
         vec![Arc::new(network)],
     );
-    let slow = ContainerResource::created(
+    let slow = ContainerResource::new(
         "slow".to_owned(),
         docker.client.clone(),
         CleanupPolicy::OnDrop,
@@ -127,12 +145,9 @@ async fn slow_network_cleanup_keeps_interrupt_escalation_pollable() {
                 .unwrap()
                 .block_on(async move {
                     let resources = [fast, slow];
-                    let cleanup = ContainerCleanup {
-                        containers: &resources,
-                    };
                     tokio::select! {
-                        () = cleanup.stop_and_remove() => {},
-                        () = escalate.notified() => cleanup.force_remove().await,
+                        () = stop_and_remove(&resources) => {},
+                        () = escalate.notified() => force_remove(&resources).await,
                     }
                 })
         }
@@ -166,12 +181,12 @@ async fn slow_network_cleanup_keeps_interrupt_escalation_pollable() {
     assert_eq!(
         fast_deletes.load(Ordering::SeqCst),
         1,
-        "escalation must await the existing removal operation"
+        "confirmed container deletion must not be repeated"
     );
     assert_eq!(
         network_deletes.load(Ordering::SeqCst),
-        2,
-        "escalation retries the cancelled network request"
+        1,
+        "a cancelled best-effort attempt must not become retained retry work"
     );
 }
 
@@ -278,7 +293,7 @@ async fn interrupted_startup_child() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn watchdog_recovers_cleanup_from_a_user_runtime_that_is_not_being_driven() {
+async fn watchdog_releases_ownership_without_waiting_for_a_paused_user_runtime() {
     use std::sync::mpsc as blocking;
     for stall_network in [false, true] {
         let reached = Arc::new(Notify::new());
@@ -332,8 +347,9 @@ async fn watchdog_recovers_cleanup_from_a_user_runtime_that_is_not_being_driven(
         #[cfg(not(feature = "reusable-containers"))]
         let policy = CleanupPolicy::OnDrop;
         let resource =
-            ContainerResource::created("paused".to_owned(), docker.client.clone(), policy, leases);
-        resource.finish_startup().unwrap();
+            ContainerResource::new("paused".to_owned(), docker.client.clone(), policy, leases);
+        super::register(resource.clone(), true);
+        super::request_removal(&resource);
         let (resume, resume_rx) = blocking::channel();
         let worker = std::thread::spawn({
             let resource = resource.clone();
@@ -359,7 +375,7 @@ async fn watchdog_recovers_cleanup_from_a_user_runtime_that_is_not_being_driven(
                 .0
                 .iter()
                 .any(|entry| entry.key() == resource.key()),
-            "pending network cleanup must remain visible after container deletion"
+            "accepted explicit removal remains eligible for watchdog"
         );
         let recovered =
             tokio::time::timeout(Duration::from_secs(2), resource.remove_for_watchdog()).await;
@@ -368,16 +384,195 @@ async fn watchdog_recovers_cleanup_from_a_user_runtime_that_is_not_being_driven(
         tokio::task::spawn_blocking(move || worker.join().unwrap())
             .await
             .unwrap();
-        recovered
+        let ownership_released = recovered
             .expect("watchdog must not wait for the user's resource or network mutex")
             .unwrap();
+        // The normal network attempt relinquishes ownership before its DELETE
+        // responds. Watchdog neither waits for it nor issues a duplicate retry.
+        assert!(ownership_released);
+        super::unregister(resource.key());
         assert_eq!(
             containers.load(Ordering::SeqCst),
             if stall_network { 1 } else { 2 }
         );
         assert_eq!(
             networks.load(Ordering::SeqCst),
-            if stall_network { 2 } else { 0 }
+            if stall_network { 1 } else { 0 }
         );
     }
+}
+
+#[test]
+fn late_registration_is_not_blocked_by_an_existing_cleanup_request() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "watchdog::tests::late_registration_child",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+#[ignore = "re-executed with an isolated watchdog registry"]
+async fn late_registration_child() {
+    let slow_started = Arc::new(Notify::new());
+    let fast_removed = Arc::new(Notify::new());
+    let release = Arc::new(Semaphore::new(0));
+    let docker = TestDocker::new({
+        let slow_started = slow_started.clone();
+        let fast_removed = fast_removed.clone();
+        let release = release.clone();
+        move |request| {
+            let slow_started = slow_started.clone();
+            let fast_removed = fast_removed.clone();
+            let release = release.clone();
+            async move {
+                if request.path.contains("/containers/slow?") {
+                    slow_started.notify_one();
+                    release.acquire().await.unwrap().forget();
+                } else if request.path.contains("/containers/late?") {
+                    fast_removed.notify_one();
+                }
+                Response::new(204, "")
+            }
+        }
+    })
+    .await;
+    let slow = ContainerResource::new(
+        "slow".into(),
+        docker.client.clone(),
+        CleanupPolicy::OnDrop,
+        vec![],
+    );
+    super::register(slow, true);
+    let draining = tokio::spawn(super::drain(true));
+    tokio::time::timeout(Duration::from_secs(2), slow_started.notified())
+        .await
+        .unwrap();
+    let late = ContainerResource::new(
+        "late".into(),
+        docker.client.clone(),
+        CleanupPolicy::OnDrop,
+        vec![],
+    );
+    super::register(late, true);
+    let attempted = tokio::time::timeout(Duration::from_secs(2), fast_removed.notified()).await;
+    release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(2), draining)
+        .await
+        .unwrap()
+        .unwrap();
+    attempted.expect("late IDs must receive a removal attempt while an earlier request stalls");
+}
+
+#[tokio::test]
+async fn independent_network_cleanup_is_polled_concurrently() {
+    let second_deleted = Arc::new(Notify::new());
+    let release = Arc::new(Semaphore::new(0));
+    let docker = TestDocker::new({
+        let second_deleted = second_deleted.clone();
+        let release = release.clone();
+        move |request| {
+            let second_deleted = second_deleted.clone();
+            let release = release.clone();
+            async move {
+                if request.method == "GET" {
+                    return Response::new(200, "[]");
+                }
+                if request.path.ends_with("/networks/create") {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    return Response::new(
+                        201,
+                        serde_json::json!({"Id":body["Name"],"Warning":""}).to_string(),
+                    );
+                }
+                if request.path.ends_with("/networks/first") {
+                    release.acquire().await.unwrap().forget();
+                } else if request.path.ends_with("/networks/second") {
+                    second_deleted.notify_one();
+                }
+                Response::new(204, "")
+            }
+        }
+    })
+    .await;
+    let mut leases = Vec::new();
+    for name in ["first", "second"] {
+        leases.push(Arc::new(
+            NetworkLease::acquire(name, docker.client.clone())
+                .await
+                .unwrap()
+                .unwrap(),
+        ));
+    }
+    let resource = ContainerResource::new(
+        "multi-network".into(),
+        docker.client.clone(),
+        CleanupPolicy::OnDrop,
+        leases,
+    );
+    let cleanup = tokio::spawn(async move { resource.remove_for_watchdog().await });
+    let attempted = tokio::time::timeout(Duration::from_secs(2), second_deleted.notified()).await;
+    release.add_permits(1);
+    assert!(cleanup.await.unwrap().unwrap());
+    attempted.expect("the second network must not wait for the first DELETE");
+}
+
+#[cfg(feature = "reusable-containers")]
+#[tokio::test]
+async fn explicit_removal_is_visible_before_its_spawned_task_runs() {
+    use crate::{ContainerAsync, GenericImage};
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let docker = TestDocker::new({
+        let deletes = deletes.clone();
+        move |_| {
+            let deletes = deletes.clone();
+            async move {
+                deletes.fetch_add(1, Ordering::SeqCst);
+                Response::new(204, "")
+            }
+        }
+    })
+    .await;
+    let resource = ContainerResource::new(
+        "accepted-rm".into(),
+        docker.client.clone(),
+        CleanupPolicy::Persistent,
+        vec![],
+    );
+    super::register(resource.clone(), true);
+    let container = ContainerAsync::construct(
+        resource.clone(),
+        GenericImage::new("unused", "unused").into(),
+        #[cfg(feature = "host-port-exposure")]
+        None,
+    );
+    let mut removal = Box::pin(container.rm());
+    tokio::select! {
+        biased;
+        _ = &mut removal => panic!("spawned removal cannot run in this poll"),
+        () = std::future::ready(()) => {},
+    }
+    drop(removal);
+    let recorded = super::registry::snapshot()
+        .0
+        .iter()
+        .any(|entry| entry.key() == resource.key());
+    let before_task_poll = deletes.load(Ordering::SeqCst);
+    resource.remove().await.unwrap();
+    super::unregister(resource.key());
+    assert!(
+        recorded,
+        "an accepted rm must already be eligible for watchdog"
+    );
+    assert_eq!(before_task_poll, 0);
 }

@@ -99,7 +99,9 @@ seven seconds. Graceful cleanup has a seven-second budget; expiration or a
 second interrupt starts force removal with a further two-second budget. Windows
 console close goes directly to that bounded force-removal phase. Network cleanup
 cannot delay process exit indefinitely, and a paused caller runtime does not
-prevent watchdog from issuing its own removal requests. Successfully initialized `Always` containers are preserved;
+prevent watchdog from issuing its own container removal requests. Network cleanup
+uses the same ownership rules; a busy network operation is skipped rather than
+blocking shutdown. Successfully initialized `Always` containers are preserved;
 `CurrentSession` containers remain eligible for interrupt cleanup even after their
 handles are dropped. Newly created containers remain eligible during startup,
 including `Always` containers, until initialization succeeds. The handler is
@@ -118,8 +120,9 @@ that ordering; an already initialized `Always` container is preserved.
 
 Cancelling an explicit `rm()` future stops waiting for its result. Its cleanup
 continues on the current runtime, which must remain running until cleanup finishes.
-Managed network deletion errors are returned by `rm()` rather than discarded.
-A pending network deletion can be retried without deleting the container again.
+Managed network deletion is best effort: errors are returned by `rm()` and
+logged during automatic cleanup. A failed attempt is not retried implicitly by a
+later start; a surviving network can be used as an externally owned network.
 The watchdog feature is optional; ordinary `Drop`, `rm()`, and shared-network
 ownership do not depend on it.
 

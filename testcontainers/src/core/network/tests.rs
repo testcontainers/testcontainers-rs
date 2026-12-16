@@ -60,15 +60,17 @@ async fn deletion_and_new_ownership_are_serialized_only_for_the_same_network() {
         .await
         .unwrap()
         .unwrap();
-    let removing = tokio::spawn(async move { first.release(RemovalMode::Normal).await });
+    let removing = tokio::spawn(async move { first.release().await });
     tokio::time::timeout(Duration::from_secs(5), deleting.notified())
         .await
         .unwrap();
-    let mut next = Box::pin(NetworkLease::acquire("serial", docker.client.clone()));
+    let mut next = tokio::spawn({
+        let client = docker.client.clone();
+        async move { NetworkLease::acquire("serial", client).await }
+    });
     let early = tokio::select! {
-        biased;
-        result = &mut next => Some(result),
-        () = std::future::ready(()) => None,
+        result = &mut next => Some(result.unwrap()),
+        () = tokio::time::sleep(Duration::from_millis(100)) => None,
     };
     let was_pending = early.is_none();
     let independent = tokio::time::timeout(
@@ -82,7 +84,7 @@ async fn deletion_and_new_ownership_are_serialized_only_for_the_same_network() {
     removing.await.unwrap().unwrap();
     let next = match early {
         Some(result) => result,
-        None => next.await,
+        None => next.await.unwrap(),
     }
     .unwrap()
     .unwrap();
@@ -95,8 +97,150 @@ async fn deletion_and_new_ownership_are_serialized_only_for_the_same_network() {
         before_release, 1,
         "the same name must wait until deletion finishes"
     );
-    next.release(RemovalMode::Normal).await.unwrap();
-    independent.release(RemovalMode::Normal).await.unwrap();
+    next.release().await.unwrap();
+    independent.release().await.unwrap();
     assert_eq!(creations.load(Ordering::SeqCst), 2);
     assert_eq!(deletions.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn failed_deletion_does_not_prevent_using_the_surviving_network() {
+    let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let docker = TestDocker::new({
+        let created = created.clone();
+        let deletes = deletes.clone();
+        move |request| {
+            let created = created.clone();
+            let deletes = deletes.clone();
+            async move {
+                if request.path.ends_with("/networks") {
+                    return Response::new(
+                        200,
+                        if created.load(Ordering::SeqCst) {
+                            r#"[{"Name":"retained"}]"#
+                        } else {
+                            "[]"
+                        },
+                    );
+                }
+                if request.path.ends_with("/networks/create") {
+                    created.store(true, Ordering::SeqCst);
+                    return Response::new(201, r#"{"Id":"retained-id","Warning":""}"#);
+                }
+                if request.method == "DELETE" {
+                    deletes.fetch_add(1, Ordering::SeqCst);
+                    return Response::new(403, r#"{"message":"network has active endpoints"}"#);
+                }
+                panic!("unexpected request {}", request.path);
+            }
+        }
+    })
+    .await;
+    let lease = NetworkLease::acquire("retained", docker.client.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(lease.release().await.is_err());
+    assert!(lease.released());
+    // Failed cleanup has no destructor retry, even if another operation owns
+    // the name gate on this current-thread runtime.
+    let slot = lease.slot.slot.clone();
+    let gate = slot.lock().await;
+    lease.release().await.unwrap();
+    assert!(lease.try_release().await.unwrap());
+    drop(lease);
+    drop(gate);
+    let next = NetworkLease::acquire("retained", docker.client.clone())
+        .await
+        .unwrap();
+    assert!(
+        next.is_none(),
+        "surviving network is external after the cleanup attempt"
+    );
+    assert_eq!(
+        deletes.load(Ordering::SeqCst),
+        1,
+        "starting must not retry deletion"
+    );
+}
+
+#[tokio::test]
+async fn dropping_a_lease_is_passive_even_while_its_network_gate_is_held() {
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let docker = TestDocker::new({
+        let deletes = deletes.clone();
+        move |request| {
+            let deletes = deletes.clone();
+            async move {
+                if request.path.ends_with("/networks") {
+                    return Response::new(200, "[]");
+                }
+                if request.path.ends_with("/networks/create") {
+                    return Response::new(201, r#"{"Id":"passive-id","Warning":""}"#);
+                }
+                if request.method == "DELETE" {
+                    deletes.fetch_add(1, Ordering::SeqCst);
+                }
+                Response::new(204, "")
+            }
+        }
+    })
+    .await;
+    let lease = NetworkLease::acquire("passive", docker.client.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let slot = lease.slot.slot.clone();
+    let gate = slot.lock().await;
+    drop(lease);
+    drop(gate);
+    assert_eq!(deletes.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(feature = "reusable-containers")]
+#[tokio::test]
+async fn a_primary_selected_by_full_id_shares_and_verifies_the_managed_network() {
+    const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let docker =
+        TestDocker::new(|request| async move {
+            if request.path.ends_with("/networks") {
+                return Response::new(200, "[]");
+            }
+            if request.path.ends_with("/networks/create") {
+                return Response::new(
+                    201,
+                    serde_json::json!({"Id": ID, "Warning": ""}).to_string(),
+                );
+            }
+            if request.path.contains(&format!("/networks/{ID}")) && request.method == "GET" {
+                return Response::new(
+                    200,
+                    serde_json::json!({"Id": ID, "Name": "by-id"}).to_string(),
+                );
+            }
+            if request.path.ends_with("/containers/existing/json") {
+                return Response::new(200, serde_json::json!({
+                "Id": "existing", "NetworkSettings": {"Networks": {"by-id": {"NetworkID": ID}}}
+            }).to_string());
+            }
+            if request.method == "DELETE" {
+                return Response::new(204, "");
+            }
+            panic!("unexpected request {}", request.path);
+        })
+        .await;
+    let owner = NetworkLease::acquire("by-id", docker.client.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let borrower = NetworkLease::managed(ID, docker.client.clone())
+        .await
+        .expect("full ID shares named ownership");
+    NetworkAttachments::default()
+        .verify_reuse(&docker.client, "existing", Some(ID))
+        .await
+        .unwrap();
+    owner.release().await.unwrap();
+    borrower.release().await.unwrap();
 }

@@ -16,7 +16,7 @@ mod docker_api;
 use docker_api::{DockerApiServer, Response};
 
 #[tokio::test]
-async fn network_failure_retries_cleanup_without_repeating_container_deletion() {
+async fn network_failure_is_reported_without_repeating_container_deletion() {
     let container_deletes = Arc::new(AtomicUsize::new(0));
     let network_deletes = Arc::new(AtomicUsize::new(0));
     let server = DockerApiServer::new({
@@ -57,7 +57,7 @@ async fn network_failure_retries_cleanup_without_repeating_container_deletion() 
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(container_deletes.load(Ordering::SeqCst), 1);
-    assert_eq!(network_deletes.load(Ordering::SeqCst), 2);
+    assert_eq!(network_deletes.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -111,7 +111,15 @@ fn startup_response(request: &docker_api::Request) -> Option<Response> {
 }
 
 fn fixture_command(endpoint: &str, helper: &str) -> tokio::process::Command {
+    // The child must not inherit tc.host from the developer's properties file.
+    // A unique, already-removed temporary path provides an empty home lookup;
+    // no child writes files there or needs to retain the directory.
+    let isolated_config = tempfile::tempdir().unwrap();
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    #[cfg(unix)]
+    child.env("HOME", isolated_config.path());
+    #[cfg(windows)]
+    child.env("USERPROFILE", isolated_config.path());
     child
         .args([helper, "--exact", "--ignored", "--nocapture"])
         .env("DOCKER_HOST", endpoint)
@@ -329,4 +337,141 @@ fn keep_drop_child() {
         .unwrap();
     drop(runtime);
     drop(container);
+}
+
+#[tokio::test]
+async fn failed_create_releases_prepared_networks() {
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let server = DockerApiServer::new({
+        let deletes = deletes.clone();
+        move |request| {
+            let deletes = deletes.clone();
+            async move {
+                if request.path.contains("/containers/create") {
+                    return Response::new(500, r#"{"message":"create failed"}"#);
+                }
+                if request.method == "DELETE" && request.path.contains("/networks/") {
+                    deletes.fetch_add(1, Ordering::SeqCst);
+                    return Response::new(204, "");
+                }
+                startup_response(&request).expect("only network preparation requests are expected")
+            }
+        }
+    })
+    .await;
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture_command(&server.endpoint, "failed_create_child").output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(deletes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+#[ignore = "re-executed with a create failure"]
+async fn failed_create_child() {
+    let result = GenericImage::new("unused", "tag")
+        .with_network("fixture-network")
+        .start()
+        .await;
+    assert!(matches!(
+        result,
+        Err(TestcontainersError::Client(ClientError::CreateContainer(_)))
+    ));
+}
+
+#[tokio::test]
+async fn cancelled_create_releases_prepared_networks_before_receiving_an_id() {
+    use std::process::Stdio;
+
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        sync::Notify,
+    };
+    let creating = Arc::new(Notify::new());
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let server = DockerApiServer::new({
+        let creating = creating.clone();
+        let deletes = deletes.clone();
+        move |request| {
+            let creating = creating.clone();
+            let deletes = deletes.clone();
+            async move {
+                if request.path.contains("/containers/create") {
+                    creating.notify_one();
+                    return std::future::pending().await;
+                }
+                if request.method == "DELETE" && request.path.contains("/networks/") {
+                    deletes.fetch_add(1, Ordering::SeqCst);
+                    return Response::new(204, "");
+                }
+                startup_response(&request).expect("only network preparation requests are expected")
+            }
+        }
+    })
+    .await;
+    let mut child = fixture_command(&server.endpoint, "cancelled_create_child")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), creating.notified())
+        .await
+        .unwrap();
+    // The parent observed create: network ownership is already held by preparation.
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"cancel\n")
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line == "CANCELLED" {
+                return;
+            }
+        }
+        panic!("child exited before cancellation completed");
+    })
+    .await
+    .unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(deletes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+#[ignore = "re-executed with a pending create response"]
+async fn cancelled_create_child() {
+    let startup = tokio::spawn(async {
+        GenericImage::new("unused", "tag")
+            .with_network("fixture-network")
+            .start()
+            .await
+    });
+    // Read stdin without blocking this current-thread runtime. The parent sends
+    // the cancellation instruction only after observing Docker's create request.
+    let input = tokio::task::spawn_blocking(|| {
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).unwrap();
+        input
+    })
+    .await
+    .unwrap();
+    assert_eq!(input.trim(), "cancel");
+    startup.abort();
+    assert!(startup.await.unwrap_err().is_cancelled());
+    println!("CANCELLED");
 }

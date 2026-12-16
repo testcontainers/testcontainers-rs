@@ -87,8 +87,9 @@ no single container is designated as the network's owner. Networks created in an
 earlier process remain externally owned and are not removed automatically.
 
 `TESTCONTAINERS_COMMAND=keep` disables automatic cleanup. Explicit `rm()` still
-removes the container, but leaves networks preserved by `keep`. Neither named
-volumes supplied by the user nor bind mounts become library-owned.
+removes the container, but leaves networks preserved by `keep`. Network deletion
+is best effort; a failed attempt does not block subsequent starts using the surviving network, which is then treated as externally owned. Neither
+named volumes supplied by the user nor bind mounts become library-owned.
 
 A primary attachment overridden by `with_host_config_modifier` is not created or
 retained by the application. If the replacement network is already managed by
@@ -103,8 +104,10 @@ and container-sharing modes still apply.
 
 The reuse fingerprint includes all requested networks and aliases. Before
 restarting or returning a matched container, the library also checks that it is on
-every requested named network and has every explicitly requested alias. Extra
-networks and aliases are allowed. Missing networks or aliases produce
+every effective named attachment and has its explicitly requested aliases. An
+attachment replaced by a host-config modifier is not required; an additional
+primary network chosen by that modifier is checked by name or Docker network ID.
+Extra networks and aliases are allowed. Missing networks or aliases produce
 `ClientError::NetworkReuse`; the library neither reconnects nor replaces the
 existing container. Remove it or choose a different reuse identity to change
 these settings. No network resources are created for a rejected reuse request.

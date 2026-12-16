@@ -103,7 +103,9 @@ where
 
     /// Commit lifecycle policy only after startup and hooks have succeeded.
     pub(crate) fn finish_startup(&self) -> Result<()> {
-        self.resource.finish_startup()
+        #[cfg(feature = "watchdog")]
+        crate::watchdog::commit(&self.resource)?;
+        Ok(())
     }
 
     /// Returns a reference to the [`Image`] of this container.
@@ -207,6 +209,8 @@ where
 
         let cleanup = self.cleanup();
         self.dropped = true;
+        #[cfg(feature = "watchdog")]
+        crate::watchdog::request_removal(&cleanup.resource);
         // The task owns cleanup without requiring the image to be 'static.
         // Cancelling its waiter does not discard an in-progress operation.
         tokio::spawn(async move {
@@ -216,11 +220,14 @@ where
             // retried ordinary cleanup. Preserve that behavior without moving I
             // into a 'static task.
             if result.is_err() && resource.policy().remove_on_drop() {
-                if let Err(error) = resource.remove().await {
-                    log::error!(
-                        "Failed to remove container {} after explicit removal failed: {error}",
-                        resource.id()
-                    );
+                if let Err(error) = (ContainerCleanup {
+                    resource,
+                    logs: None,
+                })
+                .remove()
+                .await
+                {
+                    log::error!("Failed to retry explicit container removal: {error}");
                 }
             }
             result
@@ -239,8 +246,6 @@ impl ContainerCleanup {
     const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
     async fn remove(self) -> Result<()> {
-        #[cfg(feature = "watchdog")]
-        let _intent = self.resource.removal_intent();
         if let Some(logs) = self.logs {
             // Keep the existing forced-removal semantics; first close the log stream
             // while the container and its buffered Docker logs still exist.
@@ -262,8 +267,16 @@ impl ContainerCleanup {
             }
             logs.drain(self.resource.id()).await;
         }
-        self.resource.remove().await?;
-        Ok(())
+        let result = self.resource.remove().await;
+        #[cfg(feature = "reusable-containers")]
+        if !self.resource.container_present() {
+            crate::core::reuse::ReusableResources::forget(&self.resource);
+        }
+        #[cfg(feature = "watchdog")]
+        if self.resource.ownership_released() {
+            crate::watchdog::unregister(self.resource.key());
+        }
+        result.map_err(Into::into)
     }
 }
 

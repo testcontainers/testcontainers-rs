@@ -1,18 +1,13 @@
 use std::{
     collections::HashMap,
     fmt,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex as StdMutex, OnceLock, Weak,
-    },
+    sync::{Arc, Mutex as StdMutex, OnceLock, Weak},
 };
 
 use bollard::errors::Error as BollardError;
 use tokio::sync::Mutex;
 
 use crate::core::{
-    async_drop,
-    cleanup::RemovalMode,
     client::{Client, ClientError},
     env,
 };
@@ -187,12 +182,12 @@ impl NetworkAttachments {
         })
     }
 
-    pub(crate) async fn resolve(
+    pub(crate) async fn resolve_into(
         &self,
         client: &Arc<Client>,
         primary: Option<&str>,
-    ) -> Result<Vec<Arc<NetworkLease>>, ClientError> {
-        let mut guards = Vec::new();
+        guards: &mut Vec<Arc<NetworkLease>>,
+    ) -> Result<(), ClientError> {
         for network in self.effective(primary) {
             if let Some(guard) = NetworkLease::acquire(&network.name, client.clone()).await? {
                 guards.push(Arc::new(guard));
@@ -203,7 +198,7 @@ impl NetworkAttachments {
                 guards.push(Arc::new(guard));
             }
         }
-        Ok(guards)
+        Ok(())
     }
 
     #[cfg(feature = "reusable-containers")]
@@ -303,7 +298,11 @@ impl NetworkAttachments {
             }
         }
         if let Some(primary) = self.additional_primary(primary) {
-            if !networks.contains_key(primary) {
+            if !networks.contains_key(primary)
+                && !networks
+                    .values()
+                    .any(|endpoint| endpoint.network_id.as_deref() == Some(primary))
+            {
                 return Err(NetworkReuseError::MissingNetwork(primary.to_owned()).into());
             }
         }
@@ -318,26 +317,9 @@ struct NetworkKey {
     name: String,
 }
 
-#[derive(Debug)]
-enum NetworkSlot {
-    Vacant,
-    Live(Weak<Network>),
-    Removing(Arc<NetworkRemoval>),
-}
-
-impl NetworkSlot {
-    fn idle(&self) -> bool {
-        match self {
-            Self::Vacant => true,
-            Self::Live(network) => network.strong_count() == 0,
-            Self::Removing(removal) => removal.done.load(Ordering::Acquire),
-        }
-    }
-}
-
 #[derive(Default)]
 struct NetworkRegistry {
-    slots: HashMap<NetworkKey, Arc<Mutex<NetworkSlot>>>,
+    slots: HashMap<NetworkKey, Arc<Mutex<Weak<Network>>>>,
 }
 
 static NETWORKS: OnceLock<StdMutex<NetworkRegistry>> = OnceLock::new();
@@ -345,7 +327,7 @@ static NETWORKS: OnceLock<StdMutex<NetworkRegistry>> = OnceLock::new();
 #[derive(Debug)]
 struct SlotHandle {
     key: NetworkKey,
-    slot: Arc<Mutex<NetworkSlot>>,
+    slot: Arc<Mutex<Weak<Network>>>,
 }
 
 impl NetworkRegistry {
@@ -355,11 +337,7 @@ impl NetworkRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let slot = if create {
-            registry
-                .slots
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(NetworkSlot::Vacant)))
-                .clone()
+            registry.slots.entry(key.clone()).or_default().clone()
         } else {
             registry.slots.get(&key)?.clone()
         };
@@ -373,69 +351,30 @@ impl Drop for SlotHandle {
             .get_or_init(StdMutex::default)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // O(1) retirement. A waiter or owner holds another Arc, so its operation
-        // lock cannot be replaced. Pending failed deletion remains discoverable.
-        if Arc::strong_count(&self.slot) == 2 && self.slot.try_lock().is_ok_and(|slot| slot.idle())
+        // Owners and waiters retain the slot. No I/O or registry scan in Drop.
+        if Arc::strong_count(&self.slot) == 2
+            && self
+                .slot
+                .try_lock()
+                .is_ok_and(|network| network.strong_count() == 0)
         {
             registry.slots.remove(&self.key);
         }
     }
 }
 
-/// Passive shared metadata; a lease is held independently by each container.
+/// Passive shared metadata; cleanup is performed explicitly by the owner.
 struct Network {
     name: String,
     id: String,
     client: Arc<Client>,
 }
 
-#[derive(Debug)]
-struct NetworkRemoval {
-    network: Network,
-    done: AtomicBool,
-    normal: Mutex<()>,
-}
-
-impl NetworkRemoval {
-    async fn run(&self, mode: RemovalMode) -> Result<(), ClientError> {
-        let _operation = match mode {
-            RemovalMode::Normal => Some(self.normal.lock().await),
-            #[cfg(feature = "watchdog")]
-            RemovalMode::Watchdog => None,
-        };
-        if !self.done.load(Ordering::Acquire) {
-            match self.network.client.remove_network(&self.network.id).await {
-                Ok(()) => {}
-                Err(ClientError::RemoveNetwork(BollardError::DockerResponseServerError {
-                    status_code: 404,
-                    ..
-                })) => {}
-                Err(error) => return Err(error),
-            }
-            self.done.store(true, Ordering::Release);
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-enum LeaseState {
-    Owned {
-        network: Arc<Network>,
-        slot: SlotHandle,
-    },
-    Removing {
-        removal: Arc<NetworkRemoval>,
-        slot: SlotHandle,
-    },
-    Released,
-}
-
-/// Shared handles to this value refer to one container's ownership. They do not
-/// add owners of the network. Only acquisition creates a new network owner.
+/// One container's ownership. Cloning an Arc to this lease adds no network owner.
 #[derive(Debug)]
 pub(crate) struct NetworkLease {
-    state: StdMutex<LeaseState>,
+    state: StdMutex<Option<Arc<Network>>>,
+    slot: SlotHandle,
 }
 
 impl NetworkLease {
@@ -450,166 +389,99 @@ impl NetworkLease {
         name: impl Into<String>,
         client: Arc<Client>,
     ) -> Result<Option<Self>, ClientError> {
-        let key = Self::key(name.into(), &client);
-        let Some(slot) = NetworkRegistry::slot(key, true) else {
-            unreachable!("slot creation is enabled")
-        };
-        loop {
-            let mut current = slot.slot.lock().await;
-            let network = match &*current {
-                NetworkSlot::Live(network) => network.upgrade(),
-                NetworkSlot::Vacant => None,
-                NetworkSlot::Removing(removal) => {
-                    let removal = removal.clone();
-                    drop(current);
-                    removal.run(RemovalMode::Normal).await?;
-                    let mut current = slot.slot.lock().await;
-                    if matches!(&*current, NetworkSlot::Removing(active) if Arc::ptr_eq(active, &removal))
-                    {
-                        *current = NetworkSlot::Vacant;
-                    }
-                    continue;
-                }
-            };
-            let network = if let Some(network) = network {
-                network
-            } else {
-                if client.network_exists(&slot.key.name).await? {
-                    return Ok(None);
-                }
-                let id = client.create_network(&slot.key.name).await?;
-                let network = Arc::new(Network {
-                    name: slot.key.name.clone(),
-                    id,
-                    client,
-                });
-                *current = NetworkSlot::Live(Arc::downgrade(&network));
-                network
-            };
-            drop(current);
-            return Ok(Some(Self {
-                state: StdMutex::new(LeaseState::Owned { network, slot }),
-            }));
-        }
-    }
-
-    /// Borrowing an existing container must never create or adopt a network.
-    async fn managed(name: &str, client: Arc<Client>) -> Option<Self> {
-        let slot = NetworkRegistry::slot(Self::key(name.to_owned(), &client), false)?;
-        let current = slot.slot.lock().await;
-        let network = match &*current {
-            NetworkSlot::Live(network) => network.upgrade()?,
-            NetworkSlot::Vacant | NetworkSlot::Removing(_) => return None,
+        let slot = NetworkRegistry::slot(Self::key(name.into(), &client), true)
+            .expect("slot creation is enabled");
+        let mut current = slot.slot.lock().await;
+        let network = if let Some(network) = current.upgrade() {
+            network
+        } else {
+            if client.network_exists(&slot.key.name).await? {
+                return Ok(None);
+            }
+            let id = client.create_network(&slot.key.name).await?;
+            let network = Arc::new(Network {
+                name: slot.key.name.clone(),
+                id,
+                client,
+            });
+            *current = Arc::downgrade(&network);
+            network
         };
         drop(current);
+        Ok(Some(Self {
+            state: StdMutex::new(Some(network)),
+            slot,
+        }))
+    }
+
+    /// Existing containers may share managed ownership, but never create networks.
+    async fn managed(name: &str, client: Arc<Client>) -> Option<Self> {
+        let key = Self::key(name.to_owned(), &client);
+        let slot = if let Some(slot) = NetworkRegistry::slot(key, false) {
+            slot
+        } else {
+            // Docker accepts a network ID in NetworkMode; the cache is keyed by name.
+            let inspected = client.inspect_network(name).await.ok()?;
+            NetworkRegistry::slot(Self::key(inspected.name?, &client), false)?
+        };
+        let current = slot.slot.lock().await;
+        let network = current.upgrade()?;
+        drop(current);
         Some(Self {
-            state: StdMutex::new(LeaseState::Owned { network, slot }),
+            state: StdMutex::new(Some(network)),
+            slot,
         })
     }
 
-    pub(crate) async fn release(&self, mode: RemovalMode) -> Result<(), ClientError> {
-        let removal = {
-            let action = {
-                let state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match &*state {
-                    LeaseState::Released => ReleaseAction::Done,
-                    LeaseState::Removing { removal, .. } => ReleaseAction::Remove(removal.clone()),
-                    LeaseState::Owned { slot, .. } => ReleaseAction::Lock(slot.slot.clone()),
-                }
-            };
-            match action {
-                ReleaseAction::Done => return Ok(()),
-                ReleaseAction::Remove(removal) => removal,
-                ReleaseAction::Lock(operation) => {
-                    let mut current = operation.lock().await;
-                    let mut state = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match std::mem::replace(&mut *state, LeaseState::Released) {
-                        LeaseState::Released => return Ok(()),
-                        LeaseState::Removing { removal, slot } => {
-                            *state = LeaseState::Removing {
-                                removal: removal.clone(),
-                                slot,
-                            };
-                            removal
-                        }
-                        LeaseState::Owned { network, slot } => {
-                            let Some(network) = Arc::into_inner(network) else {
-                                return Ok(());
-                            };
-                            if network.client.config.command() == env::Command::Keep {
-                                return Ok(());
-                            }
-                            let removal = Arc::new(NetworkRemoval {
-                                network,
-                                done: AtomicBool::new(false),
-                                normal: Mutex::new(()),
-                            });
-                            *current = NetworkSlot::Removing(removal.clone());
-                            *state = LeaseState::Removing {
-                                removal: removal.clone(),
-                                slot,
-                            };
-                            removal
-                        }
-                    }
-                }
-            }
+    pub(crate) fn released(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+    }
+
+    pub(crate) async fn release(&self) -> Result<(), ClientError> {
+        if self.released() {
+            return Ok(());
+        }
+        let mut current = self.slot.slot.lock().await;
+        self.release_locked(&mut current).await
+    }
+
+    /// Signal cleanup never waits for an operation on a suspended caller runtime.
+    pub(crate) async fn try_release(&self) -> Result<bool, ClientError> {
+        if self.released() {
+            return Ok(true);
+        }
+        let Ok(mut current) = self.slot.slot.try_lock() else {
+            return Ok(false);
         };
-        removal.run(mode).await?;
-        let mut state = self
+        self.release_locked(&mut current).await?;
+        Ok(true)
+    }
+
+    async fn release_locked(&self, current: &mut Weak<Network>) -> Result<(), ClientError> {
+        let network = self
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(&*state, LeaseState::Removing { removal: active, .. } if Arc::ptr_eq(active, &removal))
-        {
-            *state = LeaseState::Released;
-        }
-        Ok(())
-    }
-}
-
-enum ReleaseAction {
-    Done,
-    Remove(Arc<NetworkRemoval>),
-    Lock(Arc<Mutex<NetworkSlot>>),
-}
-
-impl Drop for NetworkLease {
-    fn drop(&mut self) {
-        let state = std::mem::replace(
-            self.state
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            LeaseState::Released,
-        );
-        let release = match &state {
-            LeaseState::Owned { network, .. } => {
-                network.client.config.command() == env::Command::Remove
-            }
-            LeaseState::Removing { removal, .. } => !removal.done.load(Ordering::Acquire),
-            LeaseState::Released => false,
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(network) = network.and_then(Arc::into_inner) else {
+            return Ok(());
         };
-        if release {
-            // Fallback before a container takes ownership. Failed deletion stays
-            // in its slot for retry; this fallback itself makes only one attempt.
-            async_drop::async_drop(async move {
-                let lease = Self {
-                    state: StdMutex::new(state),
-                };
-                if let Err(error) = lease.release(RemovalMode::Normal).await {
-                    log::error!("Failed to release network: {error}");
-                }
-                *lease
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = LeaseState::Released;
-            });
+        *current = Weak::new();
+        if network.client.config.command() == env::Command::Keep {
+            return Ok(());
+        }
+        // Keep this name's gate through the attempt, but retain no failed work.
+        // A future start inspects a surviving network and treats it as external.
+        match network.client.remove_network(&network.id).await {
+            Ok(()) => Ok(()),
+            Err(ClientError::RemoveNetwork(BollardError::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })) => Ok(()),
+            Err(error) => Err(error),
         }
     }
 }

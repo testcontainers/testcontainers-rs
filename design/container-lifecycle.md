@@ -1,105 +1,99 @@
 # Container ownership and cleanup
 
-This describes the internal model, including builds without optional features.
-The public cleanup contract is documented in
+This describes the internal model. User-facing behavior is documented in
 [cleanup configuration](../docs/features/configuration.md#container-cleanup).
 
-## Ownership
+## Responsibilities
 
 ```mermaid
 flowchart TD
-    H1[Container handle A] -->|Arc|R1[ContainerResource A]
-    H2[Container handle B] -->|Arc|R2[ContainerResource B]
-    R1 --> L1[NetworkLease A]
-    R2 --> L2[NetworkLease B]
-    L1 -->|Arc|N[Shared network metadata]
-    L2 -->|Arc|N
-    Cache[Network slot cache] -.->|Weak while live|N
-    Reuse[Reuse index - optional feature] -->|Arc|R1
-    Watchdog[Watchdog index - optional feature] -->|Arc|R1
+    Preparation[Startup preparation guard] -->|before Docker ID|Prepared[Network leases]
+    Handle[ContainerAsync handle] -->|Arc|Resource[ContainerResource]
+    Startup[Created-container guard] -->|Arc until initialized|Resource
+    Reuse[ReusableResources - optional feature] -->|Arc across handle drops|Resource
+    Watchdog[Watchdog registry - optional feature] -->|Arc for signal cleanup|Resource
+    Resource --> LeaseA[Network lease A]
+    Other[Another container resource] --> LeaseB[Network lease B]
+    LeaseA -->|Arc|Network[Shared network metadata]
+    LeaseB -->|Arc|Network
+    Cache[Network name cache] -.->|Weak|Network
 ```
 
-Each container owns its leases. Sharing a resource through several handles does
-not create extra network owners. Independent containers do acquire independent
-leases, including when parallel tests happen to use the same network name.
-The network cache holds a Weak reference while the network is live; it does not
-choose one test or one container as the network owner.
+`ContainerResource` owns one Docker ID, its client, cleanup policy and network
+leases. It knows how to remove that container and release ownership. It does not
+register itself globally, find reusable containers, drain logs, or manage runtimes.
+Its constructor has no registry side effects.
 
-There is no global container registry or shutdown admission check in a default
-build. The reuse index retains live reusable resources after their handles disappear.
-The watchdog index retains cleanup work only when that feature is enabled.
+`ContainerAsync` holds the image and log-consumer task. Its cleanup orchestration
+drains logs, runs resource cleanup and updates the optional indexes. The startup
+guards cover preparation and initialization failures. Resource and network metadata
+have passive destructors; only the orchestration guards invoke cleanup.
 
-## Resource lifecycle
+`ReusableResources` retains resources by endpoint/ID and indexes their requested
+names. The existing reuse name lock covers lookup, reconciliation and startup.
+When Docker no longer has an old ID, its leases are released before replacement.
+A missing name alone is insufficient: an externally renamed container still owns
+its networks. This check is scoped to the requested name, not a global scan.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Live: Docker ID received
-    Live --> Networks: DELETE confirmed or 404 - release reuse index
-    Networks --> Networks: network deletion failed - retain retry descriptors
-    Networks --> Complete: all leases released
-    Complete --> [*]: release watchdog index
-```
+The watchdog registry contains only optional signal-time policy and startup
+coordination. Default builds have no container registry or shutdown admission.
 
-`Networks` means this container no longer exists. Another container may still
-own a shared network; releasing this resource's lease then completes without
-removing that network. Last-owner deletion retains a retry descriptor in both
-the lease and its network slot until Docker confirms success or 404. A subsequent
-network lookup finishes that deletion before creating a new network with the name.
-
-`ContainerAsync::Drop` still invokes the existing async-drop bridge. `rm()` owns
-an asynchronous cleanup task, so cancellation stops waiting rather than losing
-cleanup. Its runtime must remain driven. Network metadata and snapshots have no
-I/O in their destructors. `NetworkLease::Drop` is the fallback when preparation
-is cancelled before the resource takes its leases.
-
-## Synchronization
-
-| Lock | Scope | Docker I/O while held? | Race it prevents |
-| --- | --- | --- | --- |
-| Resource state mutex | One container | No | Releasing leases twice or forgetting failed cleanup |
-| Normal removal mutex | One container | Yes | Duplicate ordinary removal operations |
-| Network cache mutex | Endpoint/name lookup and retirement | No | Replacing a slot while another owner or waiter uses it |
-| Network slot mutex | One endpoint/name | Only initial discovery/creation | Last-owner release versus new ownership |
-| Normal network deletion mutex | One deletion descriptor | Yes | Ordinary lookup/release joining the same DELETE |
-| Reuse index mutex | Optional reuse metadata | No | Discovering the same in-process resource |
-| Watchdog registry mutex | Optional admission, commit, selection | No | Startup commit versus shutdown selection |
-
-Normal asynchronous locks do not cover the test body, exec calls, or log delivery.
-Unrelated resources have independent operation locks. Slot retirement is O(1);
-there is no full cache scan on network acquisition. Keys use the endpoint fixed
-when Client connects, not repeated filesystem probing.
-
-Watchdog bypasses the normal-operation mutexes: a suspended caller runtime must
-not prevent recovery. Docker deletion by ID and local confirmation are idempotent.
-It works on the same lease/removal descriptors, so it cannot release an ownership
-twice or delete a network still owned by another resource.
-
-## Optional watchdog lifecycle
+## Normal cleanup
 
 ```mermaid
 flowchart LR
-    Admit[Admit startup before create] --> Starting
-    Starting -->|commit before shutdown|Ready
-    Starting -->|shutdown wins|Rollback
-    Shutdown[Close admission] --> Drain[Drain eligible resources and admitted starts]
-    Drain -->|deadline or second interrupt|Force[Independent bounded force removal]
+    Live[Container present - owns networks] -->|DELETE succeeds or returns 404|Absent[Container confirmed absent]
+    Live -->|DELETE fails|Live
+    Absent --> Release[Release each lease once]
+    Release --> Shared[Other owners remain - keep network]
+    Release --> Last[Last owner - attempt network DELETE]
+    Last --> Done[Attempt ends on success or error]
 ```
 
-Admission tickets live through preparation, create, initialization, and rollback.
-An ID returned after the first shutdown snapshot is added to the index before its
-ticket is released. Initialized Always resources are excluded, except where an
-explicit removal is already in progress. Pending network work remains indexed.
+Each container owns an independent lease. Cloning a resource or taking a watchdog
+snapshot does not add network owners. The cache's Weak reference lets parallel
+tests find the same managed network without assigning one test ownership of it.
 
-Graceful cleanup has a seven-second budget and force cleanup a further two seconds.
-The reuse index stops retaining a resource once its Docker container is gone;
-the cleanup task and optional watchdog index retain its remaining work.
+Network deletion is best effort. A failure is returned by `rm()` and logged by
+Drop cleanup. It is not retained as retry work, and a later start does not inherit
+that error: it inspects Docker and can use a surviving network as external.
+External networks, volumes and bind mounts are never adopted for deletion.
+
+Cancelling an `rm()` waiter does not cancel its owned cleanup task. That task's
+runtime must remain running. Drop uses the existing async-drop bridge; this change
+introduces no runtime or background cleanup worker.
+
+## Synchronization
+
+| Lock | Scope | Purpose |
+| --- | --- | --- |
+| Resource operation mutex | One container; normal acquisition/removal | Readiness and restart cannot race ordinary removal |
+| Network lease state mutex | One lease; no I/O | Release that owner's strong reference once |
+| Network name gate | One endpoint/name; covers discovery/create/delete | Prevent acquisition from racing last-owner deletion |
+| Network cache mutex | Short lookup/retirement; no I/O | Share a stable name gate; retire idle slots without scans |
+| Reuse storage mutex | Optional short index operations; no I/O | Retain/get/forget reusable ownership |
+| Watchdog registry mutex | Optional short metadata operations; no I/O | Order startup commit, explicit removal intent and shutdown |
+
+Unrelated networks and containers have independent operation locks. No global
+mutex spans Docker I/O, test execution, or log delivery. Endpoint identity is
+fixed when the client connects.
+
+## Optional watchdog
+
+Startup admission precedes creation. Registration follows receipt of the Docker
+ID, and policy commits after readiness/hooks. Shutdown closes admission, while
+already-admitted starts remain accounted for until startup or rollback finishes.
+Explicit `rm()` records removal intent before spawning its task, including for an
+initialized `Always` container.
+
+The watcher polls independent cleanup attempts and new registrations concurrently.
+A stalled request cannot prevent another resource or network receiving an attempt.
+It issues container DELETE independently of normal-operation locks. For networks,
+it tries the name gate without waiting; a busy gate is skipped and logged rather
+than bypassing ownership synchronization on a suspended caller runtime.
+
+There is one attempt per resource in each phase: seven seconds for graceful
+cleanup, then two seconds for force cleanup after the deadline or second interrupt.
 Windows console close starts directly with force cleanup. These are best-effort
-budgets, not a guarantee against SIGKILL, daemon failure, or a create whose ID is
-never received. No normal-exit cleanup is installed.
-
-## Tests
-
-Public-runner fault tests and HTTP fixtures live under `testcontainers/tests`.
-Children have isolated Docker configuration, without process-wide environment
-mutation in parallel tests. Unit tests retain only checks of internal state and
-controlled runtime scheduling; their private client adapter is test-only.
+budgets, not guarantees against a stalled daemon, busy networks, lost create IDs,
+or SIGKILL. No normal-exit cleanup is installed.

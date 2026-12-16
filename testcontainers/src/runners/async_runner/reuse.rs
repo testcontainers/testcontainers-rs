@@ -16,7 +16,7 @@ use crate::{
         containers::async_container::raw::RawContainer,
         copy::CopySnapshot,
         error::{ContainerMissingInfo, Result},
-        reuse::{session_id, ReuseCoordinator, ReuseIdentity},
+        reuse::{session_id, ReusableResources, ReuseCoordinator, ReuseIdentity},
         ContainerState, ReuseError,
     },
     ContainerAsync, ContainerRequest, Image, ReuseDirective,
@@ -97,6 +97,9 @@ impl ReuseRequest {
     }
 
     pub(super) async fn find(&self, client: &Client) -> Result<Option<ExistingContainer<'_>>> {
+        self.deadline
+            .run(ReusableResources::reconcile(client, &self.name))
+            .await??;
         let inspected = self
             .deadline
             .run(client.inspect_optional(&self.name))
@@ -135,12 +138,17 @@ impl ReuseRequest {
         };
         Ok(Some(ExistingContainer {
             id,
+            name: &self.name,
             state,
             coordinator: &self.coordinator,
             deadline: self.deadline,
             readiness_since,
             primary_network: self.primary_network.as_deref(),
         }))
+    }
+
+    pub(super) fn retain(&self, resource: Arc<ContainerResource>) {
+        ReusableResources::retain(&self.name, resource);
     }
 
     pub(super) fn deadline(&self) -> StartupDeadline {
@@ -162,6 +170,7 @@ impl ReuseRequest {
 /// A verified existing resource. It borrows the request so its startup lock stays held.
 pub(super) struct ExistingContainer<'a> {
     id: String,
+    name: &'a str,
     state: ExistingState,
     coordinator: &'a ReuseCoordinator,
     deadline: StartupDeadline,
@@ -189,14 +198,25 @@ impl ExistingContainer<'_> {
                     .verify_reuse(&client, &self.id, self.primary_network)
                     .await?;
                 let policy = CleanupPolicy::for_request(client.config.command(), &request);
-                let resource = ContainerResource::existing(
-                    &self.id,
-                    &client,
-                    policy,
-                    &request.networks,
-                    self.primary_network,
-                )
-                .await?;
+                let resource = if let Some(resource) = ReusableResources::get(&client, &self.id) {
+                    resource
+                } else {
+                    if client.inspect_optional(&self.id).await?.is_none() {
+                        return Err(crate::core::error::TestcontainersError::other(
+                            ResourceRemoved,
+                        ));
+                    }
+                    let networks = request
+                        .networks
+                        .managed(&client, self.primary_network)
+                        .await;
+                    let resource =
+                        ContainerResource::new(self.id.clone(), client.clone(), policy, networks);
+                    ReusableResources::retain(self.name, resource.clone());
+                    #[cfg(feature = "watchdog")]
+                    crate::watchdog::register(resource.clone(), true);
+                    resource
+                };
                 let _acquisition = resource.acquire().await?;
                 match self.state {
                     ExistingState::Stopped => {
@@ -235,3 +255,7 @@ impl ExistingContainer<'_> {
             .await?
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("container was removed while acquiring it for reuse")]
+struct ResourceRemoved;

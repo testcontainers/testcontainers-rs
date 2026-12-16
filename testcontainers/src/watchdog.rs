@@ -4,6 +4,7 @@
 //! Its handlers are installed before the first admitted start, and cleanup runs on a background thread.
 
 use std::{
+    collections::HashSet,
     future::{poll_fn, Future},
     sync::{mpsc, Arc, OnceLock},
     task::{Context, Poll},
@@ -11,13 +12,13 @@ use std::{
     time::Duration,
 };
 
-use futures::future::join_all;
+use futures::{stream::FuturesUnordered, StreamExt};
 use tokio::runtime::Runtime;
 
 use crate::core::cleanup::ContainerResource;
 
 mod registry;
-pub(crate) use registry::{admit, changed, check_startup, commit, register, unregister};
+pub(crate) use registry::{admit, check_startup, commit, register, request_removal, unregister};
 
 /// Seconds Docker gives a container to stop before killing it, small enough to fit nextest's 10 second grace period.
 const STOP_TIMEOUT_SECS: i32 = 5;
@@ -200,20 +201,31 @@ async fn clean_up(escalation: impl Future) {
 // Includes already-admitted creates that return IDs after the first snapshot.
 // The caller bounds this loop; an unresponsive daemon never delays exit forever.
 async fn drain(force: bool) {
+    let mut attempted = HashSet::new();
+    let mut pending = FuturesUnordered::new();
     loop {
         let (containers, admitted) = registry::snapshot();
-        if containers.is_empty() && admitted == 0 {
+        let empty = containers.is_empty();
+        for resource in containers {
+            if attempted.insert(resource.key().clone()) {
+                pending.push(async move {
+                    let attempt = CleanupAttempt { resource };
+                    if !force {
+                        attempt.stop().await;
+                    }
+                    attempt.remove().await;
+                });
+            }
+        }
+        if empty && admitted == 0 && pending.is_empty() {
             return;
         }
-        let cleanup = ContainerCleanup {
-            containers: &containers,
-        };
-        if force {
-            cleanup.force_remove().await;
-        } else {
-            cleanup.stop_and_remove().await;
+        // Keep polling new registrations while previous Docker requests are
+        // pending. Each resource gets one attempt per graceful/force phase.
+        tokio::select! {
+            _ = pending.next(), if !pending.is_empty() => {},
+            () = registry::wait_for_change() => {},
         }
-        registry::wait_for_change().await;
     }
 }
 
@@ -227,41 +239,47 @@ async fn force_cleanup() {
     }
 }
 
-struct ContainerCleanup<'a> {
-    containers: &'a [Arc<ContainerResource>],
+struct CleanupAttempt {
+    resource: Arc<ContainerResource>,
 }
 
-impl ContainerCleanup<'_> {
-    async fn stop_and_remove(&self) {
-        join_all(self.containers.iter().map(|resource| async move {
-            let id = resource.id();
-            if resource.container_present() {
-                let stop = resource.client().stop(id, Some(STOP_TIMEOUT_SECS));
-                match tokio::time::timeout(STOP_REQUEST_LIMIT, stop).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        log::error!("Failed to stop container {id} on interrupt: {error}")
-                    }
-                    Err(_) => log::error!(
+impl CleanupAttempt {
+    async fn stop(&self) {
+        let resource = &self.resource;
+        let id = resource.id();
+        if resource.container_present() {
+            let stop = resource.client().stop(id, Some(STOP_TIMEOUT_SECS));
+            match tokio::time::timeout(STOP_REQUEST_LIMIT, stop).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    log::error!("Failed to stop container {id} on interrupt: {error}")
+                }
+                Err(_) => log::error!(
                     "Container {id} did not stop within {STOP_REQUEST_LIMIT:?} of the interrupt"
                 ),
-                }
             }
-            Self::remove(resource).await;
-        }))
-        .await;
+        }
     }
 
-    async fn force_remove(&self) {
-        join_all(self.containers.iter().map(Self::remove)).await;
-    }
-
-    async fn remove(resource: &Arc<ContainerResource>) {
-        if let Err(error) = resource.remove_for_watchdog().await {
-            log::error!(
+    async fn remove(&self) {
+        let resource = &self.resource;
+        match resource.remove_for_watchdog().await {
+            Ok(true) => {}
+            Ok(false) => log::warn!(
+                "Network cleanup for container {} is busy; its best-effort removal may remain incomplete",
+                resource.id()
+            ),
+            Err(error) => log::error!(
                 "Failed to remove container {} on interrupt: {error}",
                 resource.id()
-            );
+            ),
+        }
+        #[cfg(feature = "reusable-containers")]
+        if !resource.container_present() {
+            crate::core::reuse::ReusableResources::forget(resource);
+        }
+        if resource.ownership_released() {
+            unregister(resource.key());
         }
     }
 }
