@@ -96,7 +96,9 @@ Unrelated networks and containers have independent operation locks. No global
 mutex spans Docker I/O, test execution, or log delivery. Endpoint identity is
 fixed when the client connects. Known managed selectors are checked against
 Docker's resolved ID; unknown external selectors are passed through. Inspection
-of managed networks requires the corresponding Docker API permission.
+of managed networks requires the corresponding Docker API permission. Reuse
+verification also resolves modifier selectors that do not match an attached
+endpoint name or full ID through Docker, even for externally owned networks.
 
 ## Optional watchdog
 

@@ -301,7 +301,10 @@ mod tests {
         );
         ReusableResources::retain("busy-name", resource.clone());
         ReusableResources::reconcile(&docker.client, "busy-name");
-        requests.recv().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
         ReusableResources::reconcile(&docker.client, "busy-name");
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), requests.recv())

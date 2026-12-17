@@ -109,6 +109,10 @@ restarting or returning a matched container, the library also checks that it is 
 every effective named attachment and has its explicitly requested aliases. An
 attachment replaced by a host-config modifier is not required; an additional
 primary network chosen by that modifier is checked by name or Docker network ID.
+If the selector is neither a reported endpoint name nor its full ID, the library
+asks Docker to resolve it. This requires permission to inspect that network,
+including when it is externally owned. Known managed selectors also require
+network inspection before the library shares their ownership.
 Extra networks and aliases are allowed. Missing networks or aliases produce
 `ClientError::NetworkReuse`; the library neither reconnects nor replaces the
 existing container. Remove it or choose a different reuse identity to change

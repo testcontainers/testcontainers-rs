@@ -670,13 +670,13 @@ async fn reusable_modifier_owns_the_effective_network_and_does_not_create_unused
 ) -> anyhow::Result<()> {
     use testcontainers::ReuseDirective;
     let docker = docker_client_instance().await?;
-    for managed_primary in [false, true] {
+    for effective in [
+        String::new(),
+        "bridge".to_owned(),
+        network_name("effective-primary"),
+    ] {
+        let managed_primary = !effective.is_empty() && effective != "bridge";
         let unused = network_name("unused-primary");
-        let effective = if managed_primary {
-            network_name("effective-primary")
-        } else {
-            "bridge".to_owned()
-        };
         let owner = if managed_primary {
             Some(sleeper().with_network(&effective).start().await?)
         } else {

@@ -177,7 +177,8 @@ impl NetworkAttachments {
 
     fn additional_primary<'a>(&self, primary: Option<&'a str>) -> Option<&'a str> {
         primary.filter(|name| {
-            !NetworkAttachment::is_mode_name(name)
+            !name.is_empty()
+                && !NetworkAttachment::is_mode_name(name)
                 && self.0.iter().all(|attachment| attachment.name() != *name)
         })
     }
@@ -358,6 +359,24 @@ impl NetworkRegistry {
         })
     }
 
+    /// Lookup an ID already resolved by Docker without interpreting it as a name.
+    fn id_slot(endpoint: &str, id: &str) -> Option<SlotHandle> {
+        let registry = NETWORKS
+            .get_or_init(StdMutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let name = registry.ids.get(&(endpoint.to_owned(), id.to_owned()))?;
+        let key = NetworkKey {
+            docker_host: endpoint.to_owned(),
+            name: name.clone(),
+        };
+        let slot = registry.slots.get(&key)?.clone();
+        Some(SlotHandle {
+            key,
+            slot: Some(slot),
+        })
+    }
+
     fn managed_slot(key: NetworkKey) -> Option<(SlotHandle, Option<String>)> {
         let registry = NETWORKS
             .get_or_init(StdMutex::default)
@@ -387,9 +406,6 @@ impl NetworkRegistry {
                 .iter()
                 .filter(|((host, id), _)| host == &key.docker_host && id.starts_with(&key.name));
             let ((_, id), name) = matches.next()?;
-            if matches.next().is_some() {
-                return None;
-            }
             (id.clone(), name.clone())
         };
         let key = NetworkKey {
@@ -561,7 +577,27 @@ impl NetworkLease {
             Err(error) => return Err(error),
         };
         if inspected.id.as_deref() != Some(&cached.id) {
-            return Ok(None);
+            // Several cached IDs may share a prefix even after Docker removes
+            // one of them. Resolve authoritatively, then borrow that generation.
+            let Some(id) = inspected.id else {
+                return Ok(None);
+            };
+            drop(current);
+            let Some(resolved) = NetworkRegistry::id_slot(client.endpoint(), &id) else {
+                return Ok(None);
+            };
+            let current = resolved.gate().lock().await;
+            let Some(cached) = current.as_ref().filter(|cached| cached.id == id) else {
+                return Ok(None);
+            };
+            let Some(network) = cached.network.upgrade() else {
+                return Ok(None);
+            };
+            drop(current);
+            return Ok(Some(Self {
+                state: StdMutex::new(Some(network)),
+                slot: resolved,
+            }));
         }
         let Some(network) = cached.network.upgrade() else {
             return Ok(None);

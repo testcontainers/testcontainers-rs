@@ -361,3 +361,73 @@ fn concurrent_last_slot_handles_retire_their_registry_entry() {
             .contains_key(&(key.docker_host, id)));
     }
 }
+
+#[tokio::test]
+async fn docker_resolves_a_prefix_shared_by_live_and_externally_removed_cached_ids() {
+    let live_id = Arc::new(std::sync::Mutex::new(String::new()));
+    let docker = TestDocker::new({
+        let live_id = live_id.clone();
+        move |request| {
+            let live_id = live_id.clone();
+            async move {
+                if request.path.ends_with("/networks") {
+                    return Response::new(200, "[]");
+                }
+                if request.path.ends_with("/networks/create") {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    let id = format!("shared-prefix-{}", body["Name"].as_str().unwrap());
+                    return Response::new(
+                        201,
+                        serde_json::json!({"Id": id, "Warning": ""}).to_string(),
+                    );
+                }
+                if request.method == "GET" && request.path.contains("/networks/shared-prefix") {
+                    return Response::new(
+                        200,
+                        serde_json::json!({"Id": *live_id.lock().unwrap()}).to_string(),
+                    );
+                }
+                if request.method == "DELETE" {
+                    return Response::new(204, "");
+                }
+                panic!("unexpected request {}", request.path);
+            }
+        }
+    })
+    .await;
+    let removed = NetworkLease::acquire("removed", docker.client.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let live = NetworkLease::acquire("live", docker.client.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let (candidate, _) =
+        NetworkRegistry::managed_slot(NetworkLease::key("shared-prefix".into(), &docker.client))
+            .unwrap();
+    let target = if candidate.key.name == "removed" {
+        &live
+    } else {
+        &removed
+    };
+    *live_id.lock().unwrap() = target.state.lock().unwrap().as_ref().unwrap().id.clone();
+    drop(candidate);
+    // An independently reserved network name can equal the resolved full ID.
+    // Authoritative ID lookup must not switch to that unrelated name slot.
+    let shadow_name = live_id.lock().unwrap().clone();
+    let shadow =
+        NetworkRegistry::slot(NetworkLease::key(shadow_name, &docker.client), true).unwrap();
+    let borrowed = NetworkLease::managed("shared-prefix", docker.client.clone())
+        .await
+        .unwrap()
+        .expect("Docker selects the remaining live ID");
+    assert!(Arc::ptr_eq(
+        target.state.lock().unwrap().as_ref().unwrap(),
+        borrowed.state.lock().unwrap().as_ref().unwrap()
+    ));
+    removed.release().await.unwrap();
+    live.release().await.unwrap();
+    borrowed.release().await.unwrap();
+    drop(shadow);
+}
