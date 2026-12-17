@@ -104,12 +104,30 @@ async fn deletion_and_new_ownership_are_serialized_only_for_the_same_network() {
     release.notify_one();
     removing.await.unwrap().unwrap();
     for (index, task) in by_id.into_iter().enumerate() {
-        let borrowed = task.await.unwrap().unwrap();
+        let result = task.await.unwrap();
         if index == 0 {
-            assert!(borrowed.is_none(), "the full removed ID cannot be borrowed");
-        }
-        if let Some(borrowed) = borrowed {
-            borrowed.release().await.unwrap();
+            assert!(
+                matches!(
+                    result,
+                    Err(ClientError::InspectNetwork(
+                        BollardError::DockerResponseServerError {
+                            status_code: 404,
+                            ..
+                        }
+                    ))
+                ),
+                "the full removed ID must fail lookup"
+            );
+        } else {
+            match result {
+                Ok(Some(borrowed)) => borrowed.release().await.unwrap(),
+                Ok(None)
+                | Err(ClientError::InspectNetwork(BollardError::DockerResponseServerError {
+                    status_code: 404,
+                    ..
+                })) => {}
+                Err(error) => panic!("unexpected prefix lookup error: {error}"),
+            }
         }
     }
     let next = match early {
@@ -315,6 +333,9 @@ async fn managed_lookup_respects_docker_resolution_of_known_prefixes() {
         }
         if request.method == "GET" && request.path.contains("/networks/local-network") {
             return Response::new(200, r#"{"Id":"external-id","Name":"local-network"}"#);
+        }
+        if request.method == "GET" && request.path.contains("/networks/external") {
+            return Response::new(200, r#"{"Id":"external-id","Name":"external"}"#);
         }
         if request.method == "DELETE" {
             return Response::new(204, "");
@@ -522,4 +543,19 @@ async fn managed_lookup_waits_for_creation_to_publish_its_authoritative_id() {
         owner.release().await.unwrap();
         borrower.release().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn missing_network_selector_is_an_error_not_external_ownership() {
+    let docker =
+        TestDocker::new(|_| async { Response::new(404, r#"{"message":"no such network"}"#) }).await;
+    assert!(matches!(
+        NetworkLease::managed("missing", docker.client.clone()).await,
+        Err(ClientError::InspectNetwork(
+            BollardError::DockerResponseServerError {
+                status_code: 404,
+                ..
+            }
+        ))
+    ));
 }

@@ -60,7 +60,7 @@ that mode instead. Aliases from the replaced attachment are not transferred to
 it. If the mode selects another configured attachment, that attachment's aliases
 are used and it is not connected a second time. Other additional attachments
 remain connected. A named network selected outside the attachment list must
-already exist.
+already exist. A missing target fails startup before container creation.
 
 ### Creation and cleanup
 
@@ -114,7 +114,7 @@ attachment replaced by a host-config modifier is not required; an additional
 primary network chosen by that modifier is checked by name or Docker network ID.
 Ownership lookup also inspects effective networks, including externally owned
 ones, so reuse requires permission to inspect them.
-Extra networks and aliases are allowed. Missing networks or aliases produce
+Extra networks and aliases are allowed. Attachment or alias mismatches produce
 `ClientError::NetworkReuse`; the library neither reconnects nor replaces the
 existing container. Remove it or choose a different reuse identity to change
 these settings. No network resources are created for a rejected reuse request.

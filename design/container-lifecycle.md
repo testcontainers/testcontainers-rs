@@ -104,6 +104,9 @@ require the corresponding Docker API permission. Exact local names wait for
 their name gate before inspection, including pending creation. ID and prefix
 selectors are inspected first; only Docker's returned ID or exact name selects
 their gate, avoiding contention through unrelated ID prefixes.
+An ownership lookup returns no lease only for an inspected, externally owned
+network. A missing selector is an error, so container creation cannot silently
+resolve it to a network created later.
 
 ## Optional watchdog
 

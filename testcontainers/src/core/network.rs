@@ -524,14 +524,7 @@ impl NetworkLease {
         loop {
             // Resolve ID/prefix selectors before waiting: an exact name may shadow a local
             // ID prefix, and must not wait for that unrelated network's gate.
-            let inspected = match client.inspect_network(name).await {
-                Ok(inspected) => inspected,
-                Err(ClientError::InspectNetwork(BollardError::DockerResponseServerError {
-                    status_code: 404,
-                    ..
-                })) => return Ok(None),
-                Err(error) => return Err(error),
-            };
+            let inspected = client.inspect_network(name).await?;
             let Some(id) = inspected.id else {
                 return Ok(None);
             };
