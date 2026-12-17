@@ -21,11 +21,12 @@ use crate::{core::ReuseError, ReuseDirective};
 use crate::{
     core::{
         async_drop,
+        cleanup::{CleanupPolicy, ContainerResource},
         client::{Client, ClientError},
-        env,
+        containers::async_container::ContainerCleanup,
         error::Result,
         mounts::{AccessMode, Mount, MountType},
-        network::Network,
+        network::{NetworkLease, PreparedNetwork, PreparedNetworkUse},
         CgroupnsMode, ContainerState,
     },
     ContainerAsync, ContainerRequest, Image,
@@ -37,33 +38,99 @@ mod startup;
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Owns prepared leases until their attachments may be used by the container.
+/// Cleanup belongs to startup orchestration; leases and metadata have passive drops.
+#[derive(Default)]
+struct NetworkPreparation {
+    networks: Vec<PreparedNetwork>,
+}
+
+impl NetworkPreparation {
+    fn take_primary(&mut self) -> Vec<Arc<NetworkLease>> {
+        let primary: Vec<_> = self
+            .networks
+            .extract_if(.., |prepared| {
+                matches!(prepared.usage, PreparedNetworkUse::Primary)
+            })
+            .map(|prepared| Arc::new(prepared.lease))
+            .collect();
+        // An ID-selected primary can also occur as a later named attachment.
+        // Discard duplicate ownership while the primary lease is retained;
+        // rollback must not release it after failed removal drops the resource.
+        self.networks.retain(|prepared| {
+            !primary
+                .iter()
+                .any(|lease| lease.same_network(&prepared.lease))
+        });
+        primary
+    }
+
+    fn transfer(&mut self, name: &str, resource: &ContainerResource) -> Result<()> {
+        if let Some(index) = self.networks.iter().position(|prepared| {
+            matches!(&prepared.usage, PreparedNetworkUse::Additional(selected) if selected == name)
+        }) {
+            let prepared = self.networks.swap_remove(index);
+            if let Err(lease) = resource.retain_network(prepared.lease) {
+                self.networks.push(PreparedNetwork { usage: prepared.usage, lease });
+                return Err(crate::TestcontainersError::other(StartupRemoved));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("container was removed during startup")]
+struct StartupRemoved;
+
+impl Drop for NetworkPreparation {
+    fn drop(&mut self) {
+        let networks = std::mem::take(&mut self.networks);
+        if networks.is_empty() {
+            return;
+        }
+        let runtime = tokio::runtime::Handle::current();
+        async_drop::async_drop(async move {
+            for prepared in networks {
+                let network = prepared.lease;
+                match network.try_release().await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // Waiting here could block the caller runtime that owns
+                        // the gate. Retain the lease until that runtime resumes.
+                        runtime.spawn(async move {
+                            if let Err(error) = network.release().await {
+                                log::error!("Failed to release a prepared network: {error}");
+                            }
+                        });
+                    }
+                    Err(error) => log::error!("Failed to clean up a prepared network: {error}"),
+                }
+            }
+        });
+    }
+}
+
 /// Removes a created container on drop, unless disarmed.
 ///
 /// Covers creation until the container's own cleanup takes over. For reusable
 /// containers it stays armed until readiness and startup hooks finish, because
 /// their normal `Drop` deliberately preserves the container.
 struct CreatedContainerGuard {
-    id: String,
-    client: Arc<Client>,
+    resource: Arc<ContainerResource>,
     armed: bool,
-    // Retain managed networks until container removal has completed.
-    _networks: Vec<Arc<Network>>,
     #[cfg(feature = "reusable-containers")]
     reuse: Option<ReuseCoordinator>,
 }
 
 impl CreatedContainerGuard {
     fn new(
-        id: String,
-        client: Arc<Client>,
-        networks: Vec<Arc<Network>>,
+        resource: Arc<ContainerResource>,
         #[cfg(feature = "reusable-containers")] reuse: Option<ReuseCoordinator>,
     ) -> Self {
         Self {
-            id,
-            client,
+            resource,
             armed: true,
-            _networks: networks,
             #[cfg(feature = "reusable-containers")]
             reuse,
         }
@@ -80,41 +147,30 @@ impl Drop for CreatedContainerGuard {
             return;
         }
 
-        let id = self.id.clone();
-        let client = self.client.clone();
-        let command = client.config.command();
+        let resource = self.resource.clone();
+        let id = resource.id().to_owned();
+        if !resource.policy().remove_on_failed_start() {
+            return;
+        }
         #[cfg(feature = "reusable-containers")]
         let reuse = self.reuse.clone();
 
+        let runtime = tokio::runtime::Handle::current();
         async_drop::async_drop(async move {
             log::trace!("Container {id} did not finish startup, cleaning up");
-            match command {
-                env::Command::Remove => match client.rm(&id).await {
-                    // a container that is still there stays registered, so that the watchdog
-                    // can still remove it on a termination signal
-                    Ok(())
-                    | Err(ClientError::RemoveContainer(
-                        BollardError::DockerResponseServerError {
-                            status_code: 404, ..
-                        },
-                    )) => {
-                        #[cfg(feature = "reusable-containers")]
-                        if let Some(reuse) = reuse {
-                            if let Err(error) = reuse.clear_initialization(&id) {
-                                log::error!(
-                                    "Failed to clear initialization state for {id}: {error}"
-                                );
-                            }
-                        }
-                        #[cfg(feature = "watchdog")]
-                        crate::watchdog::unregister(&id);
+            let result = ContainerCleanup::for_resource(resource.clone())
+                .remove_on_drop(runtime)
+                .await;
+            #[cfg(feature = "reusable-containers")]
+            if !resource.container_present() {
+                if let Some(reuse) = reuse {
+                    if let Err(error) = reuse.clear_initialization(&id) {
+                        log::error!("Failed to clear initialization state for {id}: {error}");
                     }
-                    Err(e) => {
-                        log::error!("Failed to remove container with unfinished startup: {e}");
-                    }
-                },
-                // a kept container was never registered with the watchdog
-                env::Command::Keep => {}
+                }
+            }
+            if let Err(error) = result {
+                log::error!("Failed to remove container with unfinished startup: {error}");
             }
         });
     }
@@ -173,6 +229,9 @@ where
         let host_port_exposure = HostPortExposure::setup(&mut container_req).await?;
 
         let client = Client::lazy_client().await?;
+        let cleanup_policy = CleanupPolicy::for_request(client.config.command(), &container_req);
+        #[cfg(feature = "watchdog")]
+        let _admission = crate::watchdog::admit(cleanup_policy)?;
         let mut create_options: Option<CreateContainerOptions> = None;
 
         let extra_hosts: Vec<_> = container_req
@@ -393,7 +452,11 @@ where
         let reuse_deadline: Option<StartupDeadline> = None;
 
         let create = async {
-            let network = container_req.networks.resolve(&client).await?;
+            let mut prepared = NetworkPreparation::default();
+            container_req
+                .networks
+                .resolve_into(&client, primary_network.as_deref(), &mut prepared.networks)
+                .await?;
 
             // create the container with options
             let create_result = client
@@ -417,21 +480,39 @@ where
             }?;
 
             // removes the container again if starting it fails or times out
-            let mut guard = CreatedContainerGuard::new(
+            let resource = ContainerResource::new(
                 container_id.clone(),
                 client.clone(),
-                network.clone(),
+                cleanup_policy,
+                prepared.take_primary(),
+            );
+            #[cfg(feature = "reusable-containers")]
+            if let Some(reuse) = &reuse {
+                reuse.retain(resource.clone());
+            }
+            #[cfg(feature = "watchdog")]
+            crate::watchdog::register(resource.clone(), false);
+            let mut guard = CreatedContainerGuard::new(
+                resource.clone(),
                 #[cfg(feature = "reusable-containers")]
                 reuse.as_ref().map(|reuse| reuse.coordinator().clone()),
             );
+
+            #[cfg(feature = "reusable-containers")]
+            crate::core::reuse::ReusableResources::reconcile_siblings(&resource);
+            #[cfg(feature = "watchdog")]
+            crate::watchdog::check_startup()?;
+
             #[cfg(feature = "reusable-containers")]
             if let Some(reuse) = &reuse {
                 reuse.coordinator().begin_initialization(&container_id)?;
             }
-            container_req
-                .networks
-                .connect_remaining(&client, &container_id, primary_network.as_deref())
-                .await?;
+            for network in container_req.networks.remaining(primary_network.as_deref()) {
+                prepared.transfer(network.name(), &resource)?;
+                client
+                    .connect_network(network.name(), &container_id, network.aliases())
+                    .await?;
+            }
 
             #[cfg(feature = "reusable-containers")]
             if let Some(reuse) = &mut reuse {
@@ -444,11 +525,6 @@ where
             #[cfg(not(feature = "reusable-containers"))]
             for source in container_req.copy_to_sources().collect::<Vec<_>>() {
                 client.copy_to_container(&container_id, source).await?;
-            }
-
-            #[cfg(feature = "watchdog")]
-            if client.config.command() == env::Command::Remove {
-                crate::watchdog::register(&client, container_id.clone());
             }
 
             let startup_timeout = container_req
@@ -469,10 +545,8 @@ where
                 }
 
                 let container = ContainerAsync::new(
-                    container_id,
-                    client.clone(),
+                    resource,
                     container_req,
-                    network,
                     #[cfg(feature = "host-port-exposure")]
                     host_port_exposure,
                 )
@@ -486,6 +560,7 @@ where
                 if let Some(reuse) = &reuse {
                     reuse.coordinator().clear_initialization(container.id())?;
                 }
+                container.finish_startup()?;
                 guard.disarm();
 
                 Ok(container)
@@ -561,7 +636,7 @@ mod tests {
     #[cfg(feature = "reusable-containers")]
     use crate::{core::reuse::session_id, ReuseDirective};
     use crate::{
-        core::{error::WaitContainerError, BuildImageOptions, IntoContainerPort, WaitFor},
+        core::{env, error::WaitContainerError, BuildImageOptions, IntoContainerPort, WaitFor},
         images::generic::GenericImage,
         runners::AsyncBuilder,
         GenericBuildableImage, ImageExt,
@@ -1463,5 +1538,46 @@ mod tests {
             "Container should be running after restart"
         );
         container2.rm().await.map_err(anyhow::Error::from)
+    }
+
+    #[cfg(feature = "reusable-containers")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rollback_clears_initialization_after_network_cleanup_failure() {
+        use crate::{
+            core::cleanup::CleanupPolicy,
+            test_support::{Response, TestDocker},
+        };
+        let docker = TestDocker::new(|request| async move {
+            if request.path.ends_with("/networks") {
+                return Response::new(200, "[]");
+            }
+            if request.path.ends_with("/networks/create") {
+                return Response::new(201, r#"{"Id":"rollback-network","Warning":""}"#);
+            }
+            if request.path.contains("/networks/") {
+                return Response::new(500, r#"{"message":"network failure"}"#);
+            }
+            assert_eq!(request.method, "DELETE");
+            Response::new(204, "")
+        })
+        .await;
+        let network = NetworkLease::acquire("rollback-network", docker.client.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let resource = ContainerResource::new(
+            "rollback-id".to_owned(),
+            docker.client.clone(),
+            CleanupPolicy::Persistent,
+            vec![Arc::new(network)],
+        );
+        let coordinator = ReuseCoordinator::new(docker.client.endpoint());
+        coordinator.begin_initialization(resource.id()).unwrap();
+        drop(CreatedContainerGuard::new(
+            resource.clone(),
+            Some(coordinator.clone()),
+        ));
+        assert!(!resource.container_present());
+        coordinator.ensure_initialized(resource.id()).unwrap();
     }
 }

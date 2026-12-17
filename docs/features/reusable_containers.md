@@ -38,7 +38,18 @@ a name receive a deterministic generated name.
 exit. Each test binary, and each process started by a test runner, has its own
 session. An explicit `container.rm().await` still removes a reusable container.
 See [container cleanup](configuration.md#container-cleanup) for other cleanup
-options.
+options. With the optional `watchdog` feature, process interruptions remove
+`CurrentSession` containers, including those whose handles have been dropped;
+`Always` containers are preserved after successful initialization. Global `keep`
+disables both kinds of automatic cleanup. If interrupt cleanup begins before a
+new container finishes startup, that startup returns an error and the new resource
+is eligible for cleanup. Once cleanup has begun, further starts are rejected.
+
+Successfully initialized reusable containers also retain their library-managed
+networks, including while stopped and after handles are dropped. Explicit `rm()`
+releases that container's network ownership. Shared networks stay until their last
+owner releases them. This retention does not install normal process-exit cleanup.
+Networks already present when a new process starts remain externally owned.
 
 ## Matching configuration
 

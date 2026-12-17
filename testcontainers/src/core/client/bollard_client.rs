@@ -9,17 +9,16 @@ use crate::core::env;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 const USER_AGENT_VALUE: &str = concat!("tc-rust/", env!("CARGO_PKG_VERSION"));
 
-pub(super) fn init(config: &env::Config) -> Result<Docker, bollard::errors::Error> {
-    let host = &config.docker_host();
+pub(super) fn init(config: &env::Config, host: &str) -> Result<Docker, bollard::errors::Error> {
     let host_url = Url::from_str(host)?;
 
     let docker = match host_url.scheme() {
         #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
-        "https" => connect_with_ssl(config)?,
+        "https" => connect_with_ssl(config, host)?,
         "http" | "tcp" => {
             #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
             if config.tls_verify() {
-                return Ok(connect_with_ssl(config)?.with_request_modifier(add_user_agent));
+                return Ok(connect_with_ssl(config, host)?.with_request_modifier(add_user_agent));
             }
             Docker::connect_with_http(host, DEFAULT_TIMEOUT.as_secs(), API_DEFAULT_VERSION)?
         }
@@ -46,11 +45,11 @@ fn add_user_agent(mut req: bollard::BollardRequest) -> bollard::BollardRequest {
 }
 
 #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
-fn connect_with_ssl(config: &env::Config) -> Result<Docker, bollard::errors::Error> {
+fn connect_with_ssl(config: &env::Config, host: &str) -> Result<Docker, bollard::errors::Error> {
     let cert_path = config.cert_path().expect("cert path not found");
 
     Docker::connect_with_ssl(
-        &config.docker_host(),
+        host,
         &cert_path.join("key.pem"),
         &cert_path.join("cert.pem"),
         &cert_path.join("ca.pem"),

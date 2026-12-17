@@ -14,7 +14,9 @@ use sha2::{Digest, Sha256};
 use crate::core::NetworkAttachment;
 
 mod coordinator;
+mod resources;
 pub(crate) use coordinator::ReuseCoordinator;
+pub(crate) use resources::ReusableResources;
 
 static SESSION_ID: LazyLock<ULID> = LazyLock::new(ULID::now);
 

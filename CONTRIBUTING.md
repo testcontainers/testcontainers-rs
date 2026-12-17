@@ -21,6 +21,11 @@ We rely on `rustfmt` (`nightly`):
 cargo +nightly fmt --all -- --check
 ```
 
+### Container lifecycle
+
+See [container ownership and cleanup](design/container-lifecycle.md) for the ownership
+diagrams, optional-feature boundaries, synchronization, and fault-testing strategy.
+
 ### Commits
 
 Strive for creating atomic commits.

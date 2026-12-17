@@ -60,7 +60,7 @@ that mode instead. Aliases from the replaced attachment are not transferred to
 it. If the mode selects another configured attachment, that attachment's aliases
 are used and it is not connected a second time. Other additional attachments
 remain connected. A named network selected outside the attachment list must
-already exist.
+already exist. A missing target fails startup before container creation.
 
 ### Creation and cleanup
 
@@ -74,11 +74,35 @@ The primary attachment is configured at container creation; additional networks
 are connected before the container starts or readiness checks run. This also
 works with Docker versions that accept only one endpoint in the create request.
 Failures during connection, copying, Docker startup, readiness, or initial startup
-hooks remove the created container. This includes reusable containers whose
+hooks trigger a removal attempt for the created container. If Docker refuses
+removal, cleanup still releases prepared leases for unused networks. Networks
+selected by the primary mode or an attempted connection stay protected.
+This includes reusable containers whose
 initial setup fails or is cancelled; only successfully initialized containers are
-kept for reuse. Managed network guards are
-released when their handles are dropped. `TESTCONTAINERS_COMMAND=keep` disables
-automatic cleanup; explicit `rm()` still removes the container.
+kept for reuse. For ordinary containers, managed network guards are released when
+their handles are dropped or removed. Successfully initialized reusable containers
+retain their guards independently of handles, including while stopped. Explicit
+`rm()` releases that container's retained guards; a shared network remains until
+its last owner releases it. With `watchdog`, interrupt cleanup also releases the
+guards of removed containers, while preserving dependencies of initialized
+`Always` containers. Independent parallel starts share an existing managed network;
+no single container is designated as the network's owner. Networks created in an
+earlier process remain externally owned and are not removed automatically.
+
+`TESTCONTAINERS_COMMAND=keep` disables automatic cleanup. Explicit `rm()` still
+removes the container, but leaves networks preserved by `keep`. Network deletion
+is best effort; a failed attempt does not block subsequent starts using the surviving network, which is then treated as externally owned. Neither
+named volumes supplied by the user nor bind mounts become library-owned.
+A start using a managed network whose deletion is in progress waits for that
+attempt to finish. Unrelated networks proceed independently.
+
+A primary attachment overridden by `with_host_config_modifier` is not created or
+retained by the application. If the replacement network is already managed by
+this library, the application shares its ownership; an external replacement stays
+externally owned. Modifier-selected networks are inspected to resolve their
+actual Docker identity before sharing managed ownership. This requires network
+inspection permission even for externally owned networks. A sidecar retains its
+own network attachments independently.
 
 For `host-port-exposure`, the SSH sidecar uses the first configured network; the
 application can have additional attachments. The existing restrictions on host
@@ -88,8 +112,12 @@ and container-sharing modes still apply.
 
 The reuse fingerprint includes all requested networks and aliases. Before
 restarting or returning a matched container, the library also checks that it is on
-every requested named network and has every explicitly requested alias. Extra
-networks and aliases are allowed. Missing networks or aliases produce
+every effective named attachment and has its explicitly requested aliases. An
+attachment replaced by a host-config modifier is not required; an additional
+primary network chosen by that modifier is checked by name or Docker network ID.
+Ownership lookup also inspects effective networks, including externally owned
+ones, so reuse requires permission to inspect them.
+Extra networks and aliases are allowed. Attachment or alias mismatches produce
 `ClientError::NetworkReuse`; the library neither reconnects nor replaces the
 existing container. Remove it or choose a different reuse identity to change
 these settings. No network resources are created for a rejected reuse request.

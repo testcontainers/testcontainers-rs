@@ -154,6 +154,7 @@ pub enum ClientError {
 pub(crate) struct Client {
     pub(crate) config: env::Config,
     bollard: Docker,
+    endpoint: String,
 }
 
 impl Client {
@@ -163,12 +164,21 @@ impl Client {
     }
 
     pub(crate) async fn new_with_config(config: env::Config) -> Result<Client, ClientError> {
-        let bollard = bollard_client::init(&config).map_err(ClientError::Init)?;
+        let endpoint = config.docker_host().into_owned();
+        let bollard = bollard_client::init(&config, &endpoint).map_err(ClientError::Init)?;
         let bollard = bollard
             .negotiate_version()
             .await
             .map_err(ClientError::Init)?;
-        Ok(Client { config, bollard })
+        Ok(Client {
+            config,
+            bollard,
+            endpoint,
+        })
+    }
+
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 
     pub(crate) fn stdout_logs(&self, id: &str, follow: bool) -> RawLogStream {
@@ -890,7 +900,7 @@ impl Client {
             return Ok(host.clone());
         }
 
-        let docker_host = &self.config.docker_host();
+        let docker_host = self.endpoint();
         let docker_host_url = Url::from_str(docker_host)
             .map_err(|e| ConfigurationError::InvalidDockerHost(e.to_string()))?;
 
@@ -1129,6 +1139,7 @@ mod tests {
                 anyhow::Ok(())
             });
             let client = Client {
+                endpoint: "unix:///unused".to_owned(),
                 config: env::Config::default(),
                 bollard: Docker::connect_with_http(
                     &format!("http://{address}"),
