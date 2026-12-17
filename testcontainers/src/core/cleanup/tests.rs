@@ -374,12 +374,15 @@ async fn ambiguous_removal_releases_networks_only_after_confirmed_absence() {
 
     for inspect_status in [404, 200, 500] {
         for interrupt in [false, true] {
+            let delete_targets = Arc::new(Mutex::new(Vec::new()));
             let inspections = Arc::new(AtomicUsize::new(0));
             let network_deletes = Arc::new(AtomicUsize::new(0));
             let docker = TestDocker::new({
+                let delete_targets = delete_targets.clone();
                 let inspections = inspections.clone();
                 let network_deletes = network_deletes.clone();
                 move |request| {
+                    let delete_targets = delete_targets.clone();
                     let inspections = inspections.clone();
                     let network_deletes = network_deletes.clone();
                     async move {
@@ -393,7 +396,7 @@ async fn ambiguous_removal_releases_networks_only_after_confirmed_absence() {
                             );
                         }
                         if request.method == "DELETE" && request.path.contains("/containers/") {
-                            assert!(request.path.contains("/containers/exact-container-id?"));
+                            delete_targets.lock().unwrap().push(request.path);
                             return Response::disconnect();
                         }
                         if request.method == "GET" && request.path.contains("/containers/") {
@@ -434,6 +437,13 @@ async fn ambiguous_removal_releases_networks_only_after_confirmed_absence() {
             } else {
                 resource.remove().await
             };
+            let delete_targets = delete_targets.lock().unwrap();
+            assert_eq!(delete_targets.len(), 1);
+            assert!(delete_targets[0]
+                .split('?')
+                .next()
+                .unwrap()
+                .ends_with("/containers/exact-container-id"));
             assert_eq!(inspections.load(Ordering::SeqCst), 1);
             assert_eq!(result.is_ok(), inspect_status == 404);
             if let Err(error) = result {
