@@ -26,7 +26,7 @@ use crate::{
         containers::async_container::ContainerCleanup,
         error::Result,
         mounts::{AccessMode, Mount, MountType},
-        network::NetworkLease,
+        network::{NetworkLease, PreparedNetwork, PreparedNetworkUse},
         CgroupnsMode, ContainerState,
     },
     ContainerAsync, ContainerRequest, Image,
@@ -38,28 +38,61 @@ mod startup;
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Owns networks acquired before Docker returns a container ID. Cleanup belongs
-/// to startup orchestration; the lease and shared metadata have passive drops.
+/// Owns prepared leases until their attachments may be used by the container.
+/// Cleanup belongs to startup orchestration; leases and metadata have passive drops.
 #[derive(Default)]
 struct NetworkPreparation {
-    networks: Vec<Arc<NetworkLease>>,
+    networks: Vec<PreparedNetwork>,
 }
 
 impl NetworkPreparation {
-    fn take(&mut self) -> Vec<Arc<NetworkLease>> {
-        std::mem::take(&mut self.networks)
+    fn take_primary(&mut self) -> Vec<Arc<NetworkLease>> {
+        let primary: Vec<_> = self
+            .networks
+            .extract_if(.., |prepared| {
+                matches!(prepared.usage, PreparedNetworkUse::Primary)
+            })
+            .map(|prepared| Arc::new(prepared.lease))
+            .collect();
+        // An ID-selected primary can also occur as a later named attachment.
+        // Discard duplicate ownership while the primary lease is retained;
+        // rollback must not release it after failed removal drops the resource.
+        self.networks.retain(|prepared| {
+            !primary
+                .iter()
+                .any(|lease| lease.same_network(&prepared.lease))
+        });
+        primary
+    }
+
+    fn transfer(&mut self, name: &str, resource: &ContainerResource) -> Result<()> {
+        if let Some(index) = self.networks.iter().position(|prepared| {
+            matches!(&prepared.usage, PreparedNetworkUse::Additional(selected) if selected == name)
+        }) {
+            let prepared = self.networks.swap_remove(index);
+            if let Err(lease) = resource.retain_network(prepared.lease) {
+                self.networks.push(PreparedNetwork { usage: prepared.usage, lease });
+                return Err(crate::TestcontainersError::other(StartupRemoved));
+            }
+        }
+        Ok(())
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("container was removed during startup")]
+struct StartupRemoved;
+
 impl Drop for NetworkPreparation {
     fn drop(&mut self) {
-        let networks = self.take();
+        let networks = std::mem::take(&mut self.networks);
         if networks.is_empty() {
             return;
         }
         let runtime = tokio::runtime::Handle::current();
         async_drop::async_drop(async move {
-            for network in networks {
+            for prepared in networks {
+                let network = prepared.lease;
                 match network.try_release().await {
                     Ok(true) => {}
                     Ok(false) => {
@@ -451,7 +484,7 @@ where
                 container_id.clone(),
                 client.clone(),
                 cleanup_policy,
-                prepared.take(),
+                prepared.take_primary(),
             );
             #[cfg(feature = "reusable-containers")]
             if let Some(reuse) = &reuse {
@@ -474,10 +507,12 @@ where
             if let Some(reuse) = &reuse {
                 reuse.coordinator().begin_initialization(&container_id)?;
             }
-            container_req
-                .networks
-                .connect_remaining(&client, &container_id, primary_network.as_deref())
-                .await?;
+            for network in container_req.networks.remaining(primary_network.as_deref()) {
+                prepared.transfer(network.name(), &resource)?;
+                client
+                    .connect_network(network.name(), &container_id, network.aliases())
+                    .await?;
+            }
 
             #[cfg(feature = "reusable-containers")]
             if let Some(reuse) = &mut reuse {

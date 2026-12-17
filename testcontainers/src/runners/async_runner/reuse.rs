@@ -16,7 +16,7 @@ use crate::{
         containers::async_container::raw::RawContainer,
         copy::CopySnapshot,
         error::{ContainerMissingInfo, Result, TestcontainersError},
-        network::{NetworkAttachments, NetworkLease},
+        network::{NetworkAttachments, NetworkLease, PreparedNetwork, PreparedNetworkUse},
         reuse::{session_id, ReusableResources, ReuseCoordinator, ReuseIdentity},
         ContainerState, ReuseError,
     },
@@ -199,7 +199,10 @@ impl ExistingContainer<'_> {
                     // Shutdown already removed the borrowed container. Only this
                     // rejected lease needs rollback; accepted leases stay owned.
                     let _rejected = NetworkPreparation {
-                        networks: vec![Arc::new(lease)],
+                        networks: vec![PreparedNetwork {
+                            usage: PreparedNetworkUse::Primary,
+                            lease,
+                        }],
                     };
                     return Err(TestcontainersError::other(ResourceRemoved));
                 }
@@ -244,6 +247,7 @@ impl ExistingContainer<'_> {
                 let _acquisition = resource.acquire().await?;
                 self.retain_managed_networks(&resource, &request.networks)
                     .await?;
+                ReusableResources::reconcile_siblings(&resource);
                 match state {
                     ExistingState::Stopped => {
                         self.coordinator.begin_initialization(&self.id)?;
@@ -350,6 +354,88 @@ mod tests {
         ReusableResources::forget(&resource);
         #[cfg(feature = "watchdog")]
         crate::watchdog::unregister(resource.key());
+    }
+
+    #[tokio::test]
+    async fn adoption_reconciles_history_without_waiting_for_inspection() {
+        use std::time::Duration;
+
+        let inspecting = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let docker = TestDocker::new({
+            let inspecting = inspecting.clone();
+            let release = release.clone();
+            move |request| {
+                let inspecting = inspecting.clone();
+                let release = release.clone();
+                async move {
+                    if request.path.contains("/containers/old-id/json") {
+                        inspecting.notify_one();
+                        release.acquire().await.unwrap().forget();
+                        return Response::new(404, r#"{"message":"No such container"}"#);
+                    }
+                    assert!(request.path.contains("/containers/replacement-id/json"));
+                    Response::new(
+                        200,
+                        r#"{"Id":"replacement-id","State":{"Running":true,"Status":"running"},"NetworkSettings":{"Ports":{}}}"#,
+                    )
+                }
+            }
+        })
+        .await;
+        let old = ContainerResource::new(
+            "old-id".to_owned(),
+            docker.client.clone(),
+            CleanupPolicy::Persistent,
+            Vec::new(),
+        );
+        ReusableResources::retain("same-name", old.clone());
+        let coordinator = ReuseCoordinator::new(docker.client.endpoint());
+        let candidate = ExistingContainer {
+            id: "replacement-id".to_owned(),
+            name: "same-name",
+            state: ExistingState::Running,
+            coordinator: &coordinator,
+            deadline: StartupDeadline::new(DEFAULT_STARTUP_TIMEOUT),
+            readiness_since: None,
+            primary_network: None,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            candidate.acquire(
+                docker.client.clone(),
+                GenericImage::new("unused", "tag").with_reuse(ReuseDirective::Always),
+                #[cfg(feature = "host-port-exposure")]
+                None,
+            ),
+        )
+        .await;
+        let scheduled = tokio::time::timeout(Duration::from_secs(5), inspecting.notified()).await;
+        release.add_permits(1);
+        let reclaimed = scheduled.is_ok()
+            && tokio::time::timeout(Duration::from_secs(5), async {
+                while ReusableResources::get(&docker.client, old.id()).is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok();
+        // The fixture has no real containers; clear ownership even on regression.
+        for id in [old.id(), "replacement-id"] {
+            if let Some(resource) = ReusableResources::get(&docker.client, id) {
+                ReusableResources::forget(&resource);
+                #[cfg(feature = "watchdog")]
+                crate::watchdog::unregister(resource.key());
+            }
+        }
+        result
+            .expect("adoption must not wait for historical inspection")
+            .unwrap();
+        assert!(
+            reclaimed,
+            "adoption must schedule historical reconciliation"
+        );
+        assert!(!old.container_present());
     }
 
     #[tokio::test]

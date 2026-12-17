@@ -74,7 +74,10 @@ The primary attachment is configured at container creation; additional networks
 are connected before the container starts or readiness checks run. This also
 works with Docker versions that accept only one endpoint in the create request.
 Failures during connection, copying, Docker startup, readiness, or initial startup
-hooks remove the created container. This includes reusable containers whose
+hooks trigger a removal attempt for the created container. If Docker refuses
+removal, cleanup still releases prepared leases for unused networks. Networks
+selected by the primary mode or an attempted connection stay protected.
+This includes reusable containers whose
 initial setup fails or is cancelled; only successfully initialized containers are
 kept for reuse. For ordinary containers, managed network guards are released when
 their handles are dropped or removed. Successfully initialized reusable containers

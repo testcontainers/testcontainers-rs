@@ -647,3 +647,141 @@ async fn drop_during_network_inspection_child() {
     println!("DROPPED");
     second.await.unwrap().rm().await.unwrap();
 }
+
+#[tokio::test]
+async fn failed_or_cancelled_connect_releases_only_unattempted_networks_when_removal_fails() {
+    use std::{process::Stdio, sync::Mutex};
+
+    use tokio::{io::AsyncWriteExt, sync::Notify};
+    for (cancel, modifier) in [(false, false), (true, false), (false, true)] {
+        let connecting = Arc::new(Notify::new());
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let server = DockerApiServer::new({
+            let connecting = connecting.clone();
+            let deleted = deleted.clone();
+            move |request| {
+                let connecting = connecting.clone();
+                let deleted = deleted.clone();
+                async move {
+                    if request.path.ends_with("/networks") {
+                        return Response::new(200, "[]");
+                    }
+                    if request.path.ends_with("/networks/create") {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&request.body).unwrap();
+                        let id = if body["Name"] == "used-later" {
+                            PROGRESSIVE_PRIMARY_ID.to_owned()
+                        } else {
+                            body["Name"].as_str().unwrap().to_owned()
+                        };
+                        return Response::new(
+                            201,
+                            serde_json::json!({"Id":id,"Warning":""}).to_string(),
+                        );
+                    }
+                    if request.method == "GET" && request.path.contains(PROGRESSIVE_PRIMARY_ID) {
+                        return Response::new(
+                            200,
+                            serde_json::json!({"Id":PROGRESSIVE_PRIMARY_ID,"Name":"used-later"})
+                                .to_string(),
+                        );
+                    }
+                    if request.path.contains("/containers/create") {
+                        return Response::new(201, r#"{"Id":"fixture-container","Warnings":[]}"#);
+                    }
+                    if request.path.ends_with("/networks/attempted/connect") {
+                        connecting.notify_one();
+                        if cancel {
+                            return std::future::pending().await;
+                        }
+                        return Response::new(500, r#"{"message":"connect failed"}"#);
+                    }
+                    if request.method == "DELETE" && request.path.contains("/containers/") {
+                        return Response::new(500, r#"{"message":"container removal failed"}"#);
+                    }
+                    assert_eq!(request.method, "DELETE");
+                    deleted
+                        .lock()
+                        .unwrap()
+                        .push(request.path.rsplit('/').next().unwrap().to_owned());
+                    Response::new(204, "")
+                }
+            }
+        })
+        .await;
+        let mut child = fixture_command(&server.endpoint, "progressive_connect_child")
+            .env("PROGRESSIVE_CANCEL", cancel.to_string())
+            .env("PROGRESSIVE_MODIFIER", modifier.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), connecting.notified())
+            .await
+            .unwrap();
+        if cancel {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"cancel\n")
+                .await
+                .unwrap();
+        }
+        let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            *deleted.lock().unwrap(),
+            vec!["unused"],
+            "primary and ambiguous attempted attachments must remain protected"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "re-executed with a connect and removal failure"]
+async fn progressive_connect_child() {
+    let startup = async {
+        let modifier = std::env::var("PROGRESSIVE_MODIFIER").unwrap() == "true";
+        let names = if modifier {
+            vec!["primary", "attempted", "used-later", "unused"]
+        } else {
+            vec!["primary", "attempted", "unused"]
+        };
+        let mut request = GenericImage::new("unused", "tag").with_networks(names);
+        if modifier {
+            request = request.with_host_config_modifier(|host| {
+                host.network_mode = Some(PROGRESSIVE_PRIMARY_ID.to_owned())
+            });
+        }
+        request.start().await
+    };
+    if std::env::var("PROGRESSIVE_CANCEL").unwrap() == "true" {
+        let startup = tokio::spawn(startup);
+        tokio::task::spawn_blocking(|| {
+            let mut input = String::new();
+            std::io::stdin().read_line(&mut input).unwrap();
+            assert_eq!(input.trim(), "cancel");
+        })
+        .await
+        .unwrap();
+        startup.abort();
+        assert!(startup.await.unwrap_err().is_cancelled());
+    } else {
+        assert!(matches!(
+            startup.await,
+            Err(TestcontainersError::Client(ClientError::ConnectNetwork(_)))
+        ));
+    }
+}
+
+const PROGRESSIVE_PRIMARY_ID: &str =
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";

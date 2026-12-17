@@ -12,6 +12,17 @@ use crate::core::{
     env,
 };
 
+/// A prepared lease is transferred only when Docker may use its attachment.
+pub(crate) struct PreparedNetwork {
+    pub(crate) usage: PreparedNetworkUse,
+    pub(crate) lease: NetworkLease,
+}
+
+pub(crate) enum PreparedNetworkUse {
+    Primary,
+    Additional(String),
+}
+
 /// Configuration of one container's attachment to a named network.
 /// Cloning this value copies its aliases; sharing a network name does not share aliases.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,16 +198,26 @@ impl NetworkAttachments {
         &self,
         client: &Arc<Client>,
         primary: Option<&str>,
-        guards: &mut Vec<Arc<NetworkLease>>,
+        guards: &mut Vec<PreparedNetwork>,
     ) -> Result<(), ClientError> {
         for network in self.effective(primary) {
             if let Some(guard) = NetworkLease::acquire(&network.name, client.clone()).await? {
-                guards.push(Arc::new(guard));
+                guards.push(PreparedNetwork {
+                    usage: if Some(network.name()) == primary {
+                        PreparedNetworkUse::Primary
+                    } else {
+                        PreparedNetworkUse::Additional(network.name.clone())
+                    },
+                    lease: guard,
+                });
             }
         }
         if let Some(primary) = self.additional_primary(primary) {
             if let Some(guard) = NetworkLease::managed(primary, client.clone()).await? {
-                guards.push(Arc::new(guard));
+                guards.push(PreparedNetwork {
+                    usage: PreparedNetworkUse::Primary,
+                    lease: guard,
+                });
             }
         }
         Ok(())
@@ -236,23 +257,14 @@ impl NetworkAttachments {
                 )])),
             })
     }
-    pub(crate) async fn connect_remaining(
-        &self,
-        client: &Client,
-        container: &str,
-        primary_network: Option<&str>,
-    ) -> Result<(), ClientError> {
-        for network in self
-            .0
+    pub(crate) fn remaining<'a>(
+        &'a self,
+        primary: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a NetworkAttachment> {
+        self.0
             .iter()
             .skip(1)
-            .filter(|network| Some(network.name()) != primary_network)
-        {
-            client
-                .connect_network(&network.name, container, &network.aliases)
-                .await?;
-        }
-        Ok(())
+            .filter(move |network| Some(network.name()) != primary)
     }
     #[cfg(feature = "reusable-containers")]
     pub(crate) async fn verify_reuse(
@@ -563,7 +575,6 @@ impl NetworkLease {
         }
     }
 
-    #[cfg(feature = "reusable-containers")]
     pub(crate) fn same_network(&self, other: &Self) -> bool {
         if self.slot.key.docker_host != other.slot.key.docker_host {
             return false;

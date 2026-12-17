@@ -192,9 +192,8 @@ impl ContainerResource {
         }
     }
 
-    /// Existing-container adoption publishes each acquired lease immediately.
+    /// Publish ownership before connecting an attachment or while adopting it.
     /// A concurrent confirmed removal rejects ownership of any later lease.
-    #[cfg(feature = "reusable-containers")]
     pub(crate) fn retain_network(
         &self,
         network: NetworkLease,

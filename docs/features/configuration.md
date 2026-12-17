@@ -122,9 +122,11 @@ Cancelling an explicit `rm()` future stops waiting for its result. Its cleanup
 continues on the current runtime, which must remain running until cleanup finishes.
 If synchronous Drop encounters a network operation on its caller's runtime,
 it defers that lease release until the runtime can run again. Explicit `rm().await`
-waits asynchronously for the network gate. Managed network deletion is best effort: errors are returned by `rm()` and
-logged during automatic cleanup. A failed attempt is not retried implicitly by a
-later start; a surviving network can be used as an externally owned network.
+awaits network DELETEs initiated by its own cleanup and reports their errors.
+An earlier automatic deletion may finish after `rm()` returns once this
+container's network ownership is already released; that task logs its errors.
+Network deletion remains best effort. A failed attempt is not retried implicitly
+by a later start; a surviving network can be used as an externally owned network.
 Historical records for externally removed reusable containers are checked in owned
 tasks on the existing runtime. They do not delay the requested start or removal,
 and their network cleanup may finish later. The runtime must remain running.

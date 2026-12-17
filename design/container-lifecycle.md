@@ -7,7 +7,8 @@ This describes the internal model. User-facing behavior is documented in
 
 ```mermaid
 flowchart TD
-    Preparation[Startup preparation guard] -->|before Docker ID|Prepared[Network leases]
+    Preparation[Startup preparation guard] -->|until attachment use|Prepared[Unattempted network leases]
+    Prepared -->|primary after ID, others before CONNECT|Resource
     Handle[ContainerAsync handle] -->|Arc|Resource[ContainerResource]
     Startup[Created-container guard] -->|Arc until initialized|Resource
     Reuse[ReusableResources - optional feature] -->|Arc across handle drops|Resource
@@ -32,12 +33,18 @@ fills missing leases without duplicating existing ownership.
 drains logs, runs resource cleanup and updates the optional indexes. The startup
 guards cover preparation and initialization failures. Resource and network metadata
 have passive destructors; only the orchestration guards invoke cleanup.
+The preparation guard keeps unattempted network leases across container creation.
+The resource receives primary ownership after Docker returns its ID, then each
+additional lease before its CONNECT request. Attempted connections remain possible
+dependencies even on an error. If container deletion fails, rollback can still
+release unattempted leases without deleting networks the container may use.
 
 `ReusableResources` retains resources by endpoint/ID and indexes their requested
 names. The existing reuse name lock covers lookup and startup; reconciliation is
 independent of that lock.
 The canonical name is inspected without historical cleanup on its critical path.
-After a replacement has its Docker ID and network ownership, or when explicit
+After a newly created or adopted replacement has its Docker ID and network ownership,
+or when explicit
 removal begins, storage schedules an owned reconciliation task for each retained
 resource on the caller's runtime. Each endpoint/ID has at most one check in
 flight. Its guard resets that resource's scheduling state on completion or
@@ -72,6 +79,11 @@ tests find the same managed network without assigning one test ownership of it.
 Network deletion is best effort. A failure is returned by `rm()` and logged by
 Drop cleanup. It is not retained as retry work, and a later start does not inherit
 that error: it inspects Docker and can use a surviving network as external.
+A lease records whether a container still retains the network. Releasing it can
+precede Docker's deletion acknowledgement. `rm()` awaits and reports the network
+DELETEs its cleanup initiates. An automatic attempt that already released that
+lease can finish later and logs its own errors; explicit removal does not join
+or replay that earlier attempt.
 Deletion of an older network generation uses its ID without holding the current
 generation's name gate. A current-generation deletion keeps its name gate and
 ID aliases until the attempt settles, so name, full-ID and prefix lookups cannot
