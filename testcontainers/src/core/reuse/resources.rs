@@ -22,19 +22,52 @@ struct Retained {
     reconciling: bool,
 }
 
-/// Reset scheduling flags even if the caller runtime cancels the owned job.
+/// Reset this resource's scheduling flag even if its owned job is cancelled.
 struct Reconciliation {
-    resources: Vec<Arc<ContainerResource>>,
+    resource: Arc<ContainerResource>,
+}
+
+impl Reconciliation {
+    async fn run(self) {
+        let resource = &self.resource;
+        let absent = if resource.container_present() {
+            match resource.client().inspect_optional(resource.id()).await {
+                Ok(container) => container.is_none(),
+                Err(error) => {
+                    log::warn!(
+                        "Could not reconcile reusable container {}: {error}",
+                        resource.id()
+                    );
+                    return;
+                }
+            }
+        } else {
+            true
+        };
+        if absent {
+            // Absence is already established. A network failure must not pin
+            // the absent container or stop creation of its replacement.
+            if let Err(error) = resource.confirm_removed().await {
+                log::error!(
+                    "Failed to release networks of absent reusable container {}: {error}",
+                    resource.id()
+                );
+            }
+            ReusableResources::forget(resource);
+            #[cfg(feature = "watchdog")]
+            if resource.ownership_released() {
+                crate::watchdog::unregister(resource.key());
+            }
+        }
+    }
 }
 
 impl Drop for Reconciliation {
     fn drop(&mut self) {
         let mut registry = ReusableResources::registry();
-        for resource in &self.resources {
-            if let Some(entry) = registry.resources.get_mut(resource.key()) {
-                if Arc::ptr_eq(&entry.resource, resource) {
-                    entry.reconciling = false;
-                }
+        if let Some(entry) = registry.resources.get_mut(self.resource.key()) {
+            if Arc::ptr_eq(&entry.resource, &self.resource) {
+                entry.reconciling = false;
             }
         }
     }
@@ -123,7 +156,7 @@ impl ReusableResources {
     }
 
     fn schedule(client: &Client, name: &str, excluded: Option<&str>) {
-        let resources = {
+        let reconciliations = {
             let mut registry = Self::registry();
             let name_key = (
                 client.endpoint().to_owned(),
@@ -147,50 +180,14 @@ impl ReusableResources {
                         return None;
                     }
                     entry.reconciling = true;
-                    Some(entry.resource.clone())
+                    Some(Reconciliation {
+                        resource: entry.resource.clone(),
+                    })
                 })
                 .collect::<Vec<_>>()
         };
-        if resources.is_empty() {
-            return;
-        }
-        let reconciliation = Reconciliation { resources };
-        tokio::spawn(async move {
-            for resource in &reconciliation.resources {
-                Self::reconcile_resource(resource).await;
-            }
-        });
-    }
-
-    async fn reconcile_resource(resource: &Arc<ContainerResource>) {
-        let absent = if resource.container_present() {
-            match resource.client().inspect_optional(resource.id()).await {
-                Ok(container) => container.is_none(),
-                Err(error) => {
-                    log::warn!(
-                        "Could not reconcile reusable container {}: {error}",
-                        resource.id()
-                    );
-                    return;
-                }
-            }
-        } else {
-            true
-        };
-        if absent {
-            // Absence is already established. A network failure must not pin
-            // the absent container or stop creation of its replacement.
-            if let Err(error) = resource.confirm_removed().await {
-                log::error!(
-                    "Failed to release networks of absent reusable container {}: {error}",
-                    resource.id()
-                );
-            }
-            Self::forget(resource);
-            #[cfg(feature = "watchdog")]
-            if resource.ownership_released() {
-                crate::watchdog::unregister(resource.key());
-            }
+        for reconciliation in reconciliations {
+            tokio::spawn(reconciliation.run());
         }
     }
 }
@@ -199,7 +196,7 @@ impl ReusableResources {
 mod tests {
     use super::*;
     use crate::{
-        core::cleanup::CleanupPolicy,
+        core::{cleanup::CleanupPolicy, network::NetworkLease},
         test_support::{Response, TestDocker},
     };
 
@@ -321,6 +318,100 @@ mod tests {
         release.add_permits(1);
         wait_for_reconciliation(&resource).await;
         ReusableResources::forget(&resource);
+    }
+
+    #[tokio::test]
+    async fn stalled_reconciliation_does_not_delay_another_resource() {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        let inspections = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let (blocked, mut blocked_requests) = tokio::sync::mpsc::unbounded_channel();
+        let (deleted, mut deleted_networks) = tokio::sync::mpsc::unbounded_channel();
+        let docker = TestDocker::new({
+            let inspections = inspections.clone();
+            let release = release.clone();
+            move |request| {
+                let inspections = inspections.clone();
+                let release = release.clone();
+                let blocked = blocked.clone();
+                let deleted = deleted.clone();
+                async move {
+                    if request.path.ends_with("/networks") {
+                        return Response::new(200, "[]");
+                    }
+                    if request.path.ends_with("/networks/create") {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&request.body).unwrap();
+                        return Response::new(
+                            201,
+                            serde_json::json!({"Id": body["Name"], "Warning": ""}).to_string(),
+                        );
+                    }
+                    if request.path.contains("/containers/") {
+                        if inspections.fetch_add(1, Ordering::SeqCst) == 0 {
+                            blocked.send(request.path).unwrap();
+                            release.acquire().await.unwrap().forget();
+                        }
+                        return Response::new(404, r#"{"message":"No such container"}"#);
+                    }
+                    assert_eq!(request.method, "DELETE");
+                    deleted
+                        .send(request.path.rsplit('/').next().unwrap().to_owned())
+                        .unwrap();
+                    Response::new(204, "")
+                }
+            }
+        })
+        .await;
+        let mut resources = Vec::new();
+        for (id, network) in [("old-a", "network-a"), ("old-b", "network-b")] {
+            let lease = NetworkLease::acquire(network, docker.client.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            let resource = ContainerResource::new(
+                id.to_owned(),
+                docker.client.clone(),
+                CleanupPolicy::Persistent,
+                vec![Arc::new(lease)],
+            );
+            ReusableResources::retain("same-name", resource.clone());
+            resources.push(resource);
+        }
+        ReusableResources::reconcile(&docker.client, "same-name");
+        let blocked = tokio::time::timeout(Duration::from_secs(5), blocked_requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (other, expected_network) = if blocked.contains("/old-a/") {
+            (&resources[1], "network-b")
+        } else {
+            (&resources[0], "network-a")
+        };
+        let reclaimed = tokio::time::timeout(Duration::from_secs(5), async {
+            let network = deleted_networks.recv().await;
+            wait_for_reconciliation(other).await;
+            network
+        })
+        .await;
+        // Always release the stalled request before asserting the independent result.
+        release.add_permits(1);
+        for resource in &resources {
+            wait_for_reconciliation(resource).await;
+        }
+        assert_eq!(
+            reclaimed.expect("a stalled historical ID must not delay another network"),
+            Some(expected_network.to_owned())
+        );
+        for resource in &resources {
+            assert!(!resource.container_present());
+            assert!(ReusableResources::get(&docker.client, resource.id()).is_none());
+        }
+        assert_eq!(inspections.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

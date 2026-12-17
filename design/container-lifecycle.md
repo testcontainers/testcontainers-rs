@@ -38,10 +38,12 @@ names. The existing reuse name lock covers lookup and startup; reconciliation is
 independent of that lock.
 The canonical name is inspected without historical cleanup on its critical path.
 After a replacement has its Docker ID and network ownership, or when explicit
-removal begins, storage schedules an owned reconciliation task on the caller's
-runtime. Each retained resource has at most one such check in flight. Its guard
-resets scheduling state on completion or cancellation; no separate runtime or
-persistent retry queue is involved.
+removal begins, storage schedules an owned reconciliation task for each retained
+resource on the caller's runtime. Each endpoint/ID has at most one check in
+flight. Its guard resets that resource's scheduling state on completion or
+cancellation. A stalled historical ID does not delay checks or network release
+for other IDs; shared networks still use their normal ownership gates. No
+separate runtime or persistent retry queue is involved.
 
 Slow historical inspection cannot delay the requested CREATE or DELETE. Ownership
 of an old ID is released only after Docker confirms absence. An externally renamed
