@@ -210,10 +210,12 @@ where
         let cleanup = self.cleanup();
         self.dropped = true;
         #[cfg(feature = "watchdog")]
-        crate::watchdog::request_removal(&cleanup.resource);
+        let removal_request = crate::watchdog::request_removal(&cleanup.resource);
         // The task owns cleanup without requiring the image to be 'static.
         // Cancelling its waiter does not discard an in-progress operation.
         tokio::spawn(async move {
+            #[cfg(feature = "watchdog")]
+            let _removal_request = removal_request;
             let resource = cleanup.resource.clone();
             let result = cleanup.remove().await;
             // Previously a failed explicit rm dropped the consumed handle and

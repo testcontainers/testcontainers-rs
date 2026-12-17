@@ -349,7 +349,7 @@ async fn watchdog_releases_ownership_without_waiting_for_a_paused_user_runtime()
         let resource =
             ContainerResource::new("paused".to_owned(), docker.client.clone(), policy, leases);
         super::register(resource.clone(), true);
-        super::request_removal(&resource);
+        let _removal_request = super::request_removal(&resource);
         let (resume, resume_rx) = blocking::channel();
         let worker = std::thread::spawn({
             let resource = resource.clone();
@@ -454,6 +454,7 @@ async fn late_registration_child() {
         vec![],
     );
     super::register(slow, true);
+    super::registry::close();
     let draining = tokio::spawn(super::drain(true));
     tokio::time::timeout(Duration::from_secs(2), slow_started.notified())
         .await
@@ -575,4 +576,49 @@ async fn explicit_removal_is_visible_before_its_spawned_task_runs() {
         "an accepted rm must already be eligible for watchdog"
     );
     assert_eq!(before_task_poll, 0);
+}
+
+#[cfg(feature = "reusable-containers")]
+#[tokio::test]
+async fn completed_failed_removal_does_not_change_persistent_policy() {
+    use crate::{ContainerAsync, GenericImage};
+    let docker =
+        TestDocker::new(|_| async { Response::new(500, r#"{"message":"removal failed"}"#) }).await;
+    let resource = ContainerResource::new(
+        "failed-rm".into(),
+        docker.client.clone(),
+        CleanupPolicy::Persistent,
+        vec![],
+    );
+    super::register(resource.clone(), true);
+    let eligible = || {
+        super::registry::snapshot()
+            .0
+            .iter()
+            .any(|entry| entry.key() == resource.key())
+    };
+    let first = super::request_removal(&resource);
+    let second = super::request_removal(&resource);
+    drop(first);
+    assert!(
+        eligible(),
+        "completing one operation cannot clear another's handoff"
+    );
+    drop(second);
+    assert!(!eligible());
+    let container = ContainerAsync::construct(
+        resource.clone(),
+        GenericImage::new("unused", "unused").into(),
+        #[cfg(feature = "host-port-exposure")]
+        None,
+    );
+    assert!(container.rm().await.is_err());
+    let acquisition = resource.acquire().await.unwrap();
+    let preserved = !eligible();
+    drop(acquisition);
+    super::unregister(resource.key());
+    assert!(
+        preserved,
+        "failed rm must restore persistent interrupt policy on reacquisition"
+    );
 }

@@ -194,7 +194,7 @@ impl NetworkAttachments {
             }
         }
         if let Some(primary) = self.additional_primary(primary) {
-            if let Some(guard) = NetworkLease::managed(primary, client.clone()).await {
+            if let Some(guard) = NetworkLease::managed(primary, client.clone()).await? {
                 guards.push(Arc::new(guard));
             }
         }
@@ -206,19 +206,19 @@ impl NetworkAttachments {
         &self,
         client: &Arc<Client>,
         primary: Option<&str>,
-    ) -> Vec<Arc<NetworkLease>> {
+    ) -> Result<Vec<Arc<NetworkLease>>, ClientError> {
         let mut guards = Vec::new();
         for network in self.effective(primary) {
-            if let Some(guard) = NetworkLease::managed(&network.name, client.clone()).await {
+            if let Some(guard) = NetworkLease::managed(&network.name, client.clone()).await? {
                 guards.push(Arc::new(guard));
             }
         }
         if let Some(primary) = self.additional_primary(primary) {
-            if let Some(guard) = NetworkLease::managed(primary, client.clone()).await {
+            if let Some(guard) = NetworkLease::managed(primary, client.clone()).await? {
                 guards.push(Arc::new(guard));
             }
         }
-        guards
+        Ok(guards)
     }
     pub(crate) fn configure_network_mode(&self, config: &mut bollard::models::ContainerCreateBody) {
         if let Some(first) = self.0.first() {
@@ -392,7 +392,22 @@ impl NetworkLease {
         let slot = NetworkRegistry::slot(Self::key(name.into(), &client), true)
             .expect("slot creation is enabled");
         let mut current = slot.slot.lock().await;
-        let network = if let Some(network) = current.upgrade() {
+        let cached = if let Some(network) = current.upgrade() {
+            match client.inspect_network(&network.id).await {
+                Ok(_) => Some(network),
+                Err(ClientError::InspectNetwork(BollardError::DockerResponseServerError {
+                    status_code: 404,
+                    ..
+                })) => {
+                    *current = Weak::new();
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let network = if let Some(network) = cached {
             network
         } else {
             if client.network_exists(&slot.key.name).await? {
@@ -415,22 +430,37 @@ impl NetworkLease {
     }
 
     /// Existing containers may share managed ownership, but never create networks.
-    async fn managed(name: &str, client: Arc<Client>) -> Option<Self> {
+    async fn managed(name: &str, client: Arc<Client>) -> Result<Option<Self>, ClientError> {
         let key = Self::key(name.to_owned(), &client);
         let slot = if let Some(slot) = NetworkRegistry::slot(key, false) {
             slot
         } else {
             // Docker accepts a network ID in NetworkMode; the cache is keyed by name.
-            let inspected = client.inspect_network(name).await.ok()?;
-            NetworkRegistry::slot(Self::key(inspected.name?, &client), false)?
+            let inspected = match client.inspect_network(name).await {
+                Ok(inspected) => inspected,
+                Err(ClientError::InspectNetwork(BollardError::DockerResponseServerError {
+                    status_code: 404,
+                    ..
+                })) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let Some(name) = inspected.name else {
+                return Ok(None);
+            };
+            let Some(slot) = NetworkRegistry::slot(Self::key(name, &client), false) else {
+                return Ok(None);
+            };
+            slot
         };
         let current = slot.slot.lock().await;
-        let network = current.upgrade()?;
+        let Some(network) = current.upgrade() else {
+            return Ok(None);
+        };
         drop(current);
-        Some(Self {
+        Ok(Some(Self {
             state: StdMutex::new(Some(network)),
             slot,
-        })
+        }))
     }
 
     pub(crate) fn released(&self) -> bool {
@@ -466,10 +496,15 @@ impl NetworkLease {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        let is_current = network
+            .as_ref()
+            .is_some_and(|network| Weak::ptr_eq(current, &Arc::downgrade(network)));
         let Some(network) = network.and_then(Arc::into_inner) else {
             return Ok(());
         };
-        *current = Weak::new();
+        if is_current {
+            *current = Weak::new();
+        }
         if network.client.config.command() == env::Command::Keep {
             return Ok(());
         }

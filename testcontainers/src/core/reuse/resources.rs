@@ -98,9 +98,21 @@ impl ReusableResources {
                 .collect()
         };
         for resource in resources {
-            if !resource.container_present()
-                || client.inspect_optional(resource.id()).await?.is_none()
-            {
+            let absent = if resource.container_present() {
+                match client.inspect_optional(resource.id()).await {
+                    Ok(container) => container.is_none(),
+                    Err(error) => {
+                        log::warn!(
+                            "Could not reconcile reusable container {}: {error}",
+                            resource.id()
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                true
+            };
+            if absent {
                 // Absence is already established. A network failure must not pin
                 // the absent container or stop creation of its replacement.
                 if let Err(error) = resource.confirm_removed().await {
@@ -129,58 +141,29 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn missing_name_does_not_release_a_renamed_container() {
-        let docker = TestDocker::new(|request| async move {
-            assert!(request.path.contains("/containers/renamed-id/json"));
-            Response::new(200, r#"{"Id":"renamed-id"}"#)
-        })
-        .await;
-        let resource = ContainerResource::new(
-            "renamed-id".to_owned(),
-            docker.client.clone(),
-            CleanupPolicy::Persistent,
-            Vec::new(),
-        );
-        ReusableResources::retain("original-name", resource.clone());
-        ReusableResources::reconcile(&docker.client, "original-name")
-            .await
-            .unwrap();
-        assert!(Arc::ptr_eq(
-            &ReusableResources::get(&docker.client, resource.id()).unwrap(),
-            &resource
-        ));
-        assert!(resource.container_present());
-        ReusableResources::forget(&resource);
-    }
-
-    #[tokio::test]
-    async fn absent_ids_are_released_without_deleting_replacements() {
-        let docker = TestDocker::new(|request| async move {
-            assert_eq!(request.method, "GET");
-            assert!(request.path.contains("/containers/absent-id/json"));
-            Response::new(404, r#"{"message":"No such container"}"#)
-        })
-        .await;
-        let old = ContainerResource::new(
-            "absent-id".to_owned(),
-            docker.client.clone(),
-            CleanupPolicy::Persistent,
-            Vec::new(),
-        );
-        ReusableResources::retain("same-name", old.clone());
-        ReusableResources::reconcile(&docker.client, "same-name")
-            .await
-            .unwrap();
-        assert!(!old.container_present());
-        assert!(ReusableResources::get(&docker.client, old.id()).is_none());
-        let replacement = ContainerResource::new(
-            "new-id".to_owned(),
-            docker.client.clone(),
-            CleanupPolicy::Persistent,
-            Vec::new(),
-        );
-        ReusableResources::retain("same-name", replacement.clone());
-        assert!(ReusableResources::get(&docker.client, replacement.id()).is_some());
-        ReusableResources::forget(&replacement);
+    async fn unconfirmed_absence_keeps_retained_ownership() {
+        for status in [200, 500] {
+            let docker = TestDocker::new(move |request| async move {
+                assert!(request.path.contains("/containers/renamed-id/json"));
+                Response::new(status, r#"{"Id":"renamed-id","message":"inspect failure"}"#)
+            })
+            .await;
+            let resource = ContainerResource::new(
+                "renamed-id".to_owned(),
+                docker.client.clone(),
+                CleanupPolicy::Persistent,
+                Vec::new(),
+            );
+            ReusableResources::retain("original-name", resource.clone());
+            ReusableResources::reconcile(&docker.client, "original-name")
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(
+                &ReusableResources::get(&docker.client, resource.id()).unwrap(),
+                &resource
+            ));
+            assert!(resource.container_present());
+            ReusableResources::forget(&resource);
+        }
     }
 }

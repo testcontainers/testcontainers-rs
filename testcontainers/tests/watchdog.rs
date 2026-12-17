@@ -378,21 +378,25 @@ async fn check_interrupt_policy(keep: bool, keep_handles: bool) {
         let shared = format!("{label}-shared");
         let session = format!("{label}-session");
         let shared_preserved = docker.inspect_network(&shared, None).await.is_ok();
-        let session_removed = matches!(
-            docker.inspect_network(&session, None).await,
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404,
-                ..
-            })
-        );
+        let session_result = docker.inspect_network(&session, None).await;
         let ordinary_network = format!("{label}-ordinary");
-        let ordinary_removed = matches!(
-            docker.inspect_network(&ordinary_network, None).await,
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404,
-                ..
-            })
-        );
+        let ordinary_result = docker.inspect_network(&ordinary_network, None).await;
+        for result in [session_result, ordinary_result] {
+            if keep {
+                assert!(result.is_ok(), "keep must preserve the network: {result:?}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(bollard::errors::Error::DockerResponseServerError {
+                            status_code: 404,
+                            ..
+                        })
+                    ),
+                    "remove must confirm network absence: {result:?}"
+                );
+            }
+        }
         assert_eq!(status.signal(), Some(SIGINT));
         policies.sort();
         let expected = if keep {
@@ -405,8 +409,6 @@ async fn check_interrupt_policy(keep: bool, keep_handles: bool) {
         };
         assert_eq!(policies, expected);
         assert!(shared_preserved);
-        assert_eq!(session_removed, !keep);
-        assert_eq!(ordinary_removed, !keep);
         assert!(
             can_restart,
             "preserved container must still have its network"

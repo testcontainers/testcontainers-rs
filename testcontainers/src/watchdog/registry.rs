@@ -20,12 +20,30 @@ enum Startup {
 struct Entry {
     resource: Arc<ContainerResource>,
     startup: Startup,
-    removal_requested: bool,
+    active_removals: usize,
+}
+
+impl Entry {
+    fn eligible(&self) -> bool {
+        self.active_removals > 0
+            || match self.startup {
+                Startup::Starting => self.resource.policy().remove_on_failed_start(),
+                Startup::Ready => self.resource.policy().remove_on_interrupt(),
+            }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+enum Phase {
+    #[default]
+    Open,
+    Closing,
+    Finished,
 }
 
 #[derive(Default)]
 struct Registry {
-    closing: bool,
+    phase: Phase,
     admitted: usize,
     entries: HashMap<ContainerKey, Entry>,
 }
@@ -42,10 +60,35 @@ impl Registry {
     }
 
     fn ensure_open(&self) -> Result<()> {
-        if self.closing {
-            return Err(TestcontainersError::other(StartupInterrupted));
+        match self.phase {
+            Phase::Open => Ok(()),
+            Phase::Closing | Phase::Finished => Err(TestcontainersError::other(StartupInterrupted)),
         }
-        Ok(())
+    }
+
+    fn request_removal(&mut self, key: &ContainerKey) -> bool {
+        if matches!(self.phase, Phase::Finished) {
+            return false;
+        }
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+        entry.active_removals += 1;
+        true
+    }
+
+    fn finish_if_idle(&mut self) -> bool {
+        match self.phase {
+            Phase::Open => false,
+            Phase::Closing => {
+                if self.admitted != 0 || self.entries.values().any(Entry::eligible) {
+                    return false;
+                }
+                self.phase = Phase::Finished;
+                true
+            }
+            Phase::Finished => true,
+        }
     }
 }
 
@@ -87,16 +130,16 @@ pub(crate) fn register(resource: Arc<ContainerResource>, ready: bool) {
     };
     let previous = {
         let mut registry = Registry::lock();
-        let removal_requested = registry
+        let active_removals = registry
             .entries
             .get(resource.key())
-            .is_some_and(|entry| entry.removal_requested);
+            .map_or(0, |entry| entry.active_removals);
         registry.entries.insert(
             resource.key().clone(),
             Entry {
                 resource,
                 startup,
-                removal_requested,
+                active_removals,
             },
         )
     };
@@ -122,12 +165,31 @@ pub(crate) fn commit(resource: &ContainerResource) -> Result<()> {
     Ok(())
 }
 
-/// Record accepted explicit removal before its asynchronous task is spawned.
-pub(crate) fn request_removal(resource: &ContainerResource) {
-    if let Some(entry) = Registry::lock().entries.get_mut(resource.key()) {
-        entry.removal_requested = true;
+/// Keeps one accepted removal eligible until its owned task finishes.
+pub(crate) struct RemovalRequest(ContainerKey);
+
+impl Drop for RemovalRequest {
+    fn drop(&mut self) {
+        if let Some(entry) = Registry::lock().entries.get_mut(&self.0) {
+            entry.active_removals -= 1;
+        }
+        changed();
     }
+}
+
+/// The handoff and shutdown's final idle check use the same lock.
+pub(crate) fn request_removal(resource: &ContainerResource) -> Option<RemovalRequest> {
+    let mut registry = Registry::lock();
+    if !registry.request_removal(resource.key()) {
+        return None;
+    }
+    drop(registry);
     changed();
+    Some(RemovalRequest(resource.key().clone()))
+}
+
+pub(super) fn finish_if_idle() -> bool {
+    Registry::lock().finish_if_idle()
 }
 
 pub(crate) fn unregister(key: &ContainerKey) {
@@ -138,7 +200,11 @@ pub(crate) fn unregister(key: &ContainerKey) {
 }
 
 pub(crate) fn close() {
-    Registry::lock().closing = true;
+    let mut registry = Registry::lock();
+    if matches!(registry.phase, Phase::Open) {
+        registry.phase = Phase::Closing;
+    }
+    drop(registry);
     changed();
 }
 
@@ -147,13 +213,7 @@ pub(super) fn snapshot() -> (Vec<Arc<ContainerResource>>, usize) {
     let resources = registry
         .entries
         .values()
-        .filter(|entry| {
-            entry.removal_requested
-                || match entry.startup {
-                    Startup::Starting => entry.resource.policy().remove_on_failed_start(),
-                    Startup::Ready => entry.resource.policy().remove_on_interrupt(),
-                }
-        })
+        .filter(|entry| entry.eligible())
         .map(|entry| entry.resource.clone())
         .collect();
     (resources, registry.admitted)
@@ -167,5 +227,44 @@ pub(super) async fn wait_for_change() {
     tokio::select! {
         () = CHANGED.notified() => {},
         () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {},
+    }
+}
+
+#[cfg(all(test, feature = "reusable-containers"))]
+mod tests {
+    use super::*;
+    use crate::test_support::{Response, TestDocker};
+
+    #[tokio::test]
+    async fn final_idle_check_orders_with_removal_handoffs() {
+        let docker = TestDocker::new(|_| async { Response::new(204, "") }).await;
+        let resource = ContainerResource::new(
+            "handoff".into(),
+            docker.client.clone(),
+            CleanupPolicy::Persistent,
+            vec![],
+        );
+        let key = resource.key().clone();
+        let mut registry = Registry {
+            phase: Phase::Closing,
+            ..Default::default()
+        };
+        registry.entries.insert(
+            key.clone(),
+            Entry {
+                resource,
+                startup: Startup::Ready,
+                active_removals: 0,
+            },
+        );
+        // A stale empty snapshot cannot finish after a removal was accepted.
+        assert!(!registry.entries.values().any(Entry::eligible));
+        assert!(registry.request_removal(&key));
+        assert!(!registry.finish_if_idle());
+        registry.entries.get_mut(&key).unwrap().active_removals -= 1;
+        assert!(registry.finish_if_idle());
+        // Conversely, finishing first closes the handoff to subsequent callers.
+        assert!(!registry.request_removal(&key));
+        assert!(!registry.entries.values().any(Entry::eligible));
     }
 }

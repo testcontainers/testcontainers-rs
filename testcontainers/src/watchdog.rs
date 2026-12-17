@@ -204,8 +204,7 @@ async fn drain(force: bool) {
     let mut attempted = HashSet::new();
     let mut pending = FuturesUnordered::new();
     loop {
-        let (containers, admitted) = registry::snapshot();
-        let empty = containers.is_empty();
+        let (containers, _) = registry::snapshot();
         for resource in containers {
             if attempted.insert(resource.key().clone()) {
                 pending.push(async move {
@@ -217,7 +216,7 @@ async fn drain(force: bool) {
                 });
             }
         }
-        if empty && admitted == 0 && pending.is_empty() {
+        if pending.is_empty() && registry::finish_if_idle() {
             return;
         }
         // Keep polling new registrations while previous Docker requests are

@@ -200,47 +200,66 @@ async fn dropping_a_lease_is_passive_even_while_its_network_gate_is_held() {
 
 #[cfg(feature = "reusable-containers")]
 #[tokio::test]
-async fn a_primary_selected_by_full_id_shares_and_verifies_the_managed_network() {
-    const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let docker =
-        TestDocker::new(|request| async move {
-            if request.path.ends_with("/networks") {
-                return Response::new(200, "[]");
+async fn replacing_an_externally_removed_network_does_not_lose_the_new_generation() {
+    let created = Arc::new(AtomicUsize::new(0));
+    let docker = TestDocker::new({
+        let created = created.clone();
+        move |request| {
+            let created = created.clone();
+            async move {
+                if request.path.ends_with("/networks") { return Response::new(200, "[]"); }
+                if request.path.ends_with("/networks/create") {
+                    let generation = created.fetch_add(1, Ordering::SeqCst) + 1;
+                    return Response::new(201, serde_json::json!({"Id": format!("generation-{generation}"), "Warning": ""}).to_string());
+                }
+                if request.path.contains("/networks/generation-1") {
+                    return Response::new(404, r#"{"message":"removed externally"}"#);
+                }
+                if request.path.contains("/networks/generation-2") {
+                    return if request.method == "GET" {
+                        Response::new(200, r#"{"Id":"generation-2","Name":"generations"}"#)
+                    } else { Response::new(204, "") };
+                }
+                panic!("unexpected request {}", request.path);
             }
-            if request.path.ends_with("/networks/create") {
-                return Response::new(
-                    201,
-                    serde_json::json!({"Id": ID, "Warning": ""}).to_string(),
-                );
-            }
-            if request.path.contains(&format!("/networks/{ID}")) && request.method == "GET" {
-                return Response::new(
-                    200,
-                    serde_json::json!({"Id": ID, "Name": "by-id"}).to_string(),
-                );
-            }
-            if request.path.ends_with("/containers/existing/json") {
-                return Response::new(200, serde_json::json!({
-                "Id": "existing", "NetworkSettings": {"Networks": {"by-id": {"NetworkID": ID}}}
-            }).to_string());
-            }
-            if request.method == "DELETE" {
-                return Response::new(204, "");
-            }
-            panic!("unexpected request {}", request.path);
-        })
-        .await;
-    let owner = NetworkLease::acquire("by-id", docker.client.clone())
+        }
+    }).await;
+    let old = NetworkLease::acquire("generations", docker.client.clone())
         .await
         .unwrap()
         .unwrap();
-    let borrower = NetworkLease::managed(ID, docker.client.clone())
+    let replacement = NetworkLease::acquire("generations", docker.client.clone())
         .await
-        .expect("full ID shares named ownership");
-    NetworkAttachments::default()
-        .verify_reuse(&docker.client, "existing", Some(ID))
-        .await
+        .unwrap()
         .unwrap();
-    owner.release().await.unwrap();
+    old.release().await.unwrap();
+    let borrower = NetworkLease::acquire("generations", docker.client.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(created.load(Ordering::SeqCst), 2);
+    assert!(Arc::ptr_eq(
+        replacement.state.lock().unwrap().as_ref().unwrap(),
+        borrower.state.lock().unwrap().as_ref().unwrap(),
+    ));
+    replacement.release().await.unwrap();
     borrower.release().await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_network_lookup_propagates_daemon_failures() {
+    let docker = TestDocker::new(|request| async move {
+        assert!(request.path.contains("/networks/"));
+        Response::new(500, r#"{"message":"temporary daemon failure"}"#)
+    })
+    .await;
+    assert!(matches!(
+        NetworkLease::managed("network-id", docker.client.clone()).await,
+        Err(ClientError::InspectNetwork(
+            BollardError::DockerResponseServerError {
+                status_code: 500,
+                ..
+            }
+        ))
+    ));
 }

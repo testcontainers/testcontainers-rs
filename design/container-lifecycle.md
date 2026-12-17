@@ -84,7 +84,9 @@ Startup admission precedes creation. Registration follows receipt of the Docker
 ID, and policy commits after readiness/hooks. Shutdown closes admission, while
 already-admitted starts remain accounted for until startup or rollback finishes.
 Explicit `rm()` records removal intent before spawning its task, including for an
-initialized `Always` container.
+initialized `Always` container. Each operation retains its own request guard until
+its task finishes; a failed removal cannot change the policy of a later reuse.
+The final idle decision closes further watchdog handoffs under the registry lock.
 
 The watcher polls independent cleanup attempts and new registrations concurrently.
 A stalled request cannot prevent another resource or network receiving an attempt.

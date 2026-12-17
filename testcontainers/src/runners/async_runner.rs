@@ -127,26 +127,18 @@ impl Drop for CreatedContainerGuard {
             #[cfg(feature = "reusable-containers")]
             if !resource.container_present() {
                 crate::core::reuse::ReusableResources::forget(&resource);
+                if let Some(reuse) = reuse {
+                    if let Err(error) = reuse.clear_initialization(&id) {
+                        log::error!("Failed to clear initialization state for {id}: {error}");
+                    }
+                }
             }
             #[cfg(feature = "watchdog")]
             if resource.ownership_released() {
                 crate::watchdog::unregister(resource.key());
             }
-            match result {
-                // a container that is still there stays registered, so that the watchdog
-                // can still remove it on a termination signal
-                Ok(()) =>
-                {
-                    #[cfg(feature = "reusable-containers")]
-                    if let Some(reuse) = reuse {
-                        if let Err(error) = reuse.clear_initialization(&id) {
-                            log::error!("Failed to clear initialization state for {id}: {error}");
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::error!("Failed to remove container with unfinished startup: {e}");
-                }
+            if let Err(error) = result {
+                log::error!("Failed to remove container with unfinished startup: {error}");
             }
         });
     }
@@ -1510,5 +1502,46 @@ mod tests {
             "Container should be running after restart"
         );
         container2.rm().await.map_err(anyhow::Error::from)
+    }
+
+    #[cfg(feature = "reusable-containers")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rollback_clears_initialization_after_network_cleanup_failure() {
+        use crate::{
+            core::cleanup::CleanupPolicy,
+            test_support::{Response, TestDocker},
+        };
+        let docker = TestDocker::new(|request| async move {
+            if request.path.ends_with("/networks") {
+                return Response::new(200, "[]");
+            }
+            if request.path.ends_with("/networks/create") {
+                return Response::new(201, r#"{"Id":"rollback-network","Warning":""}"#);
+            }
+            if request.path.contains("/networks/") {
+                return Response::new(500, r#"{"message":"network failure"}"#);
+            }
+            assert_eq!(request.method, "DELETE");
+            Response::new(204, "")
+        })
+        .await;
+        let network = NetworkLease::acquire("rollback-network", docker.client.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let resource = ContainerResource::new(
+            "rollback-id".to_owned(),
+            docker.client.clone(),
+            CleanupPolicy::Persistent,
+            vec![Arc::new(network)],
+        );
+        let coordinator = ReuseCoordinator::new(docker.client.endpoint());
+        coordinator.begin_initialization(resource.id()).unwrap();
+        drop(CreatedContainerGuard::new(
+            resource.clone(),
+            Some(coordinator.clone()),
+        ));
+        assert!(!resource.container_present());
+        coordinator.ensure_initialized(resource.id()).unwrap();
     }
 }

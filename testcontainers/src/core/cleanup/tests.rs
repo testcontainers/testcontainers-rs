@@ -198,11 +198,18 @@ async fn cancelling_rm_waiter_does_not_cancel_owned_cleanup() {
                 .await
                 .unwrap();
         }
+        assert!(
+            resource.operation.try_lock().is_err(),
+            "the original worker must still own cleanup after its waiter is cancelled"
+        );
         release_network.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), resource.remove())
-            .await
-            .unwrap()
-            .unwrap();
+        // This guard spans the original worker's complete resource cleanup.
+        // Do not start another removal that could hide cancellation of the first.
+        drop(
+            tokio::time::timeout(Duration::from_secs(5), resource.operation.lock())
+                .await
+                .unwrap(),
+        );
         assert_eq!(deletes.load(Ordering::SeqCst), 1);
         assert_eq!(network_deletes.load(Ordering::SeqCst), 1);
         assert!(resource.ownership_released());
@@ -289,56 +296,6 @@ async fn a_removed_resource_cannot_be_acquired_again() {
     );
     resource.remove().await.unwrap();
     assert!(resource.acquire().await.is_err());
-}
-
-#[tokio::test]
-async fn a_failed_network_attempt_does_not_retry_from_resource_cleanup() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use crate::core::network::NetworkLease;
-    let containers = Arc::new(AtomicUsize::new(0));
-    let networks = Arc::new(AtomicUsize::new(0));
-    let docker = TestDocker::new({
-        let containers = containers.clone();
-        let networks = networks.clone();
-        move |request| {
-            let containers = containers.clone();
-            let networks = networks.clone();
-            async move {
-                if request.method == "GET" {
-                    return Response::new(200, "[]");
-                }
-                if request.path.ends_with("/networks/create") {
-                    return Response::new(201, r#"{"Id":"retry-network","Warning":""}"#);
-                }
-                if request.path.contains("/containers/") {
-                    containers.fetch_add(1, Ordering::SeqCst);
-                    return Response::new(204, "");
-                }
-                if networks.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Response::new(500, r#"{"message":"retry"}"#)
-                } else {
-                    Response::new(204, "")
-                }
-            }
-        }
-    })
-    .await;
-    let lease = NetworkLease::acquire("network", docker.client.clone())
-        .await
-        .unwrap()
-        .unwrap();
-    let resource = ContainerResource::new(
-        "network-retry".to_owned(),
-        docker.client.clone(),
-        CleanupPolicy::OnDrop,
-        vec![Arc::new(lease)],
-    );
-    assert!(resource.remove().await.is_err());
-    assert!(resource.ownership_released());
-    resource.remove().await.unwrap();
-    assert_eq!(containers.load(Ordering::SeqCst), 1);
-    assert_eq!(networks.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

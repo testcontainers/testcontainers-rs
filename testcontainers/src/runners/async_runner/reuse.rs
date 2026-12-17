@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use bollard::{
-    models::{ContainerCreateBody, ContainerStateStatusEnum},
+    models::{ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum},
     query_parameters::{CreateContainerOptions, CreateContainerOptionsBuilder},
 };
 use tokio::sync::OwnedMutexGuard;
@@ -15,7 +15,7 @@ use crate::{
         client::{Client, ClientError},
         containers::async_container::raw::RawContainer,
         copy::CopySnapshot,
-        error::{ContainerMissingInfo, Result},
+        error::{ContainerMissingInfo, Result, TestcontainersError},
         reuse::{session_id, ReusableResources, ReuseCoordinator, ReuseIdentity},
         ContainerState, ReuseError,
     },
@@ -117,25 +117,10 @@ impl ReuseRequest {
             .and_then(|state| state.finished_at.clone());
         let id = existing
             .id
+            .clone()
             .ok_or_else(|| ContainerMissingInfo::new(&self.name, "Id"))?;
         self.coordinator.ensure_initialized(&id)?;
-        let status = existing
-            .state
-            .as_ref()
-            .and_then(|state| state.status.as_ref());
-        let state = match status {
-            Some(ContainerStateStatusEnum::RUNNING) => ExistingState::Running,
-            Some(ContainerStateStatusEnum::EXITED) => ExistingState::Stopped,
-            _ => {
-                return Err(ReuseError::InvalidState {
-                    id,
-                    state: status
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| "unknown".to_owned()),
-                }
-                .into())
-            }
-        };
+        let state = ExistingState::from_inspect(&id, &existing)?;
         Ok(Some(ExistingContainer {
             id,
             name: &self.name,
@@ -183,6 +168,26 @@ enum ExistingState {
     Stopped,
 }
 
+impl ExistingState {
+    fn from_inspect(id: &str, inspected: &ContainerInspectResponse) -> Result<Self> {
+        let status = inspected
+            .state
+            .as_ref()
+            .and_then(|state| state.status.as_ref());
+        match status {
+            Some(ContainerStateStatusEnum::RUNNING) => Ok(Self::Running),
+            Some(ContainerStateStatusEnum::EXITED) => Ok(Self::Stopped),
+            _ => Err(ReuseError::InvalidState {
+                id: id.to_owned(),
+                state: status
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "unknown".to_owned()),
+            }
+            .into()),
+        }
+    }
+}
+
 impl ExistingContainer<'_> {
     pub(super) async fn acquire<I: Image>(
         self,
@@ -198,18 +203,21 @@ impl ExistingContainer<'_> {
                     .verify_reuse(&client, &self.id, self.primary_network)
                     .await?;
                 let policy = CleanupPolicy::for_request(client.config.command(), &request);
+                let mut state = self.state;
+                let mut readiness_since = self.readiness_since;
                 let resource = if let Some(resource) = ReusableResources::get(&client, &self.id) {
                     resource
                 } else {
-                    if client.inspect_optional(&self.id).await?.is_none() {
-                        return Err(crate::core::error::TestcontainersError::other(
-                            ResourceRemoved,
-                        ));
-                    }
+                    let inspected = client
+                        .inspect_optional(&self.id)
+                        .await?
+                        .ok_or_else(|| TestcontainersError::other(ResourceRemoved))?;
+                    state = ExistingState::from_inspect(&self.id, &inspected)?;
+                    readiness_since = inspected.state.and_then(|state| state.finished_at);
                     let networks = request
                         .networks
                         .managed(&client, self.primary_network)
-                        .await;
+                        .await?;
                     let resource =
                         ContainerResource::new(self.id.clone(), client.clone(), policy, networks);
                     ReusableResources::retain(self.name, resource.clone());
@@ -218,7 +226,7 @@ impl ExistingContainer<'_> {
                     resource
                 };
                 let _acquisition = resource.acquire().await?;
-                match self.state {
+                match state {
                     ExistingState::Stopped => {
                         self.coordinator.begin_initialization(&self.id)?;
                         client.start_container(&self.id).await?;
@@ -228,15 +236,15 @@ impl ExistingContainer<'_> {
                 // StartedAt can follow the first log. Use the previous FinishedAt,
                 // captured before startup, so immediate output remains visible.
                 let raw = RawContainer::new(self.id.clone(), client.clone())
-                    .with_readiness_since(self.readiness_since);
-                if let ExistingState::Stopped = self.state {
+                    .with_readiness_since(readiness_since);
+                if let ExistingState::Stopped = state {
                     let state = ContainerState::from_raw(&raw).await?;
                     for command in request.image().exec_before_ready(state)? {
                         raw.exec(command).await?;
                     }
                 }
                 raw.block_until_ready(request.ready_conditions()).await?;
-                if let ExistingState::Stopped = self.state {
+                if let ExistingState::Stopped = state {
                     let state = ContainerState::from_raw(&raw).await?;
                     for command in request.image().exec_after_start_async(state).await? {
                         raw.exec(command).await?;
@@ -259,3 +267,70 @@ impl ExistingContainer<'_> {
 #[derive(Debug, thiserror::Error)]
 #[error("container was removed while acquiring it for reuse")]
 struct ResourceRemoved;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::{
+        test_support::{Response, TestDocker},
+        GenericImage, ImageExt,
+    };
+
+    #[tokio::test]
+    async fn adoption_restarts_using_the_newer_inspected_status() {
+        let started = Arc::new(AtomicBool::new(false));
+        let docker = TestDocker::new({
+            let started = started.clone();
+            move |request| {
+                let started = started.clone();
+                async move {
+                    if request.path.ends_with("/start") {
+                        started.store(true, Ordering::SeqCst);
+                        return Response::new(204, "");
+                    }
+                    assert!(request.path.contains("/containers/adopted/json"));
+                    let running = started.load(Ordering::SeqCst);
+                    let body = serde_json::json!({
+                        "Id":"adopted", "State":{
+                            "Running":running,
+                            "Status":if running {"running"} else {"exited"},
+                            "FinishedAt":"2026-12-16T00:00:00Z"
+                        }, "NetworkSettings":{"Ports":{}}
+                    });
+                    Response::new(200, body.to_string())
+                }
+            }
+        })
+        .await;
+        let coordinator = ReuseCoordinator::new(docker.client.endpoint());
+        let candidate = ExistingContainer {
+            id: "adopted".to_owned(),
+            name: "adopted",
+            state: ExistingState::Running,
+            coordinator: &coordinator,
+            deadline: StartupDeadline::new(DEFAULT_STARTUP_TIMEOUT),
+            readiness_since: None,
+            primary_network: None,
+        };
+        let container = candidate
+            .acquire(
+                docker.client.clone(),
+                GenericImage::new("unused", "tag").with_reuse(ReuseDirective::Always),
+                #[cfg(feature = "host-port-exposure")]
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            started.load(Ordering::SeqCst),
+            "the newer EXITED observation must trigger restart"
+        );
+        // This test owns no real Docker resource.
+        let resource = ReusableResources::get(&docker.client, container.id()).unwrap();
+        ReusableResources::forget(&resource);
+        #[cfg(feature = "watchdog")]
+        crate::watchdog::unregister(resource.key());
+    }
+}
