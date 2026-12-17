@@ -14,14 +14,23 @@ pub(crate) struct Request {
 }
 
 pub(crate) struct Response {
-    status: u16,
+    status: Option<u16>,
     body: String,
 }
 
 impl Response {
+    // The same fixture is compiled separately by library and integration tests.
+    #[allow(dead_code)]
+    pub(crate) fn disconnect() -> Self {
+        Self {
+            status: None,
+            body: String::new(),
+        }
+    }
+
     pub(crate) fn new(status: u16, body: impl Into<String>) -> Self {
         Self {
-            status,
+            status: Some(status),
             body: body.into(),
         }
     }
@@ -100,8 +109,9 @@ impl Request {
 
 impl Response {
     async fn write(self, mut stream: TcpStream) {
+        let Some(status) = self.status else { return };
         let response = format!("HTTP/1.1 {} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            self.status, self.body.len(), self.body);
+            status, self.body.len(), self.body);
         // A cancelled stop request can close the peer before the fixture answers.
         let _ = stream.write_all(response.as_bytes()).await;
     }

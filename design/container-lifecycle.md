@@ -76,6 +76,11 @@ Each container owns an independent lease. Cloning a resource or taking a watchdo
 snapshot does not add network owners. The cache's Weak reference lets parallel
 tests find the same managed network without assigning one test ownership of it.
 
+If a container DELETE loses its response, cleanup inspects that exact ID once.
+Only an inspection returning 404 confirms absence and permits network release.
+A live container or failed inspection preserves ownership and the original error;
+explicit Docker error responses remain errors without this recovery check.
+
 Network deletion is best effort. A failure is returned by `rm()` and logged by
 Drop cleanup. It is not retained as retry work, and a later start does not inherit
 that error: it inspects Docker and can use a surviving network as external.

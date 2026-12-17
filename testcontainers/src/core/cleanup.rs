@@ -245,7 +245,26 @@ impl ContainerResource {
                     status_code: 404,
                     ..
                 })) => {}
-                Err(error) => return Err(error),
+                Err(
+                    error @ ClientError::RemoveContainer(BollardError::DockerResponseServerError {
+                        ..
+                    }),
+                ) => return Err(error),
+                Err(error) => {
+                    // A lost response does not prove DELETE failed. Only a
+                    // 404 for this exact ID proves its leases can be released.
+                    if !matches!(
+                        self.client.inspect(self.id()).await,
+                        Err(ClientError::InspectContainer(
+                            BollardError::DockerResponseServerError {
+                                status_code: 404,
+                                ..
+                            }
+                        ))
+                    ) {
+                        return Err(error);
+                    }
+                }
             }
         }
         Ok(())

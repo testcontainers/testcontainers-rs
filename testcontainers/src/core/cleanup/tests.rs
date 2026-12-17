@@ -367,3 +367,83 @@ async fn log_draining_stop_waits_for_an_active_reuse_acquisition() {
         .await
         .expect("STOP must occur once acquisition ends");
 }
+
+#[tokio::test]
+async fn ambiguous_removal_releases_networks_only_after_confirmed_absence() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for inspect_status in [404, 200, 500] {
+        for interrupt in [false, true] {
+            let inspections = Arc::new(AtomicUsize::new(0));
+            let network_deletes = Arc::new(AtomicUsize::new(0));
+            let docker = TestDocker::new({
+                let inspections = inspections.clone();
+                let network_deletes = network_deletes.clone();
+                move |request| {
+                    let inspections = inspections.clone();
+                    let network_deletes = network_deletes.clone();
+                    async move {
+                        if request.method == "GET" && request.path.ends_with("/networks") {
+                            return Response::new(200, "[]");
+                        }
+                        if request.path.ends_with("/networks/create") {
+                            return Response::new(
+                                201,
+                                r#"{"Id":"ambiguous-network-id","Warning":""}"#,
+                            );
+                        }
+                        if request.method == "DELETE" && request.path.contains("/containers/") {
+                            assert!(request.path.contains("/containers/exact-container-id?"));
+                            return Response::disconnect();
+                        }
+                        if request.method == "GET" && request.path.contains("/containers/") {
+                            assert!(request
+                                .path
+                                .ends_with("/containers/exact-container-id/json"));
+                            inspections.fetch_add(1, Ordering::SeqCst);
+                            return Response::new(
+                                inspect_status,
+                                if inspect_status == 200 {
+                                    r#"{"Id":"exact-container-id"}"#
+                                } else {
+                                    r#"{"message":"inspection failed"}"#
+                                },
+                            );
+                        }
+                        if request.method == "DELETE" && request.path.contains("/networks/") {
+                            network_deletes.fetch_add(1, Ordering::SeqCst);
+                            return Response::new(204, "");
+                        }
+                        panic!("unexpected request {} {}", request.method, request.path);
+                    }
+                }
+            })
+            .await;
+            let network = NetworkLease::acquire("ambiguous-network", docker.client.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            let resource = ContainerResource::new(
+                "exact-container-id".to_owned(),
+                docker.client.clone(),
+                CleanupPolicy::OnDrop,
+                vec![Arc::new(network)],
+            );
+            let result = if interrupt {
+                resource.try_remove().await.map(|_| ())
+            } else {
+                resource.remove().await
+            };
+            assert_eq!(inspections.load(Ordering::SeqCst), 1);
+            assert_eq!(result.is_ok(), inspect_status == 404);
+            if let Err(error) = result {
+                assert!(matches!(error, ClientError::RemoveContainer(_)));
+            }
+            assert_eq!(resource.ownership_released(), inspect_status == 404);
+            assert_eq!(
+                network_deletes.load(Ordering::SeqCst),
+                usize::from(inspect_status == 404)
+            );
+        }
+    }
+}
