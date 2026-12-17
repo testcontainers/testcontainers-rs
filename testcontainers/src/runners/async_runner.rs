@@ -465,6 +465,8 @@ where
                 reuse.as_ref().map(|reuse| reuse.coordinator().clone()),
             );
 
+            #[cfg(feature = "reusable-containers")]
+            crate::core::reuse::ReusableResources::reconcile_siblings(&resource);
             #[cfg(feature = "watchdog")]
             crate::watchdog::check_startup()?;
 

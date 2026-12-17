@@ -171,6 +171,15 @@ impl ContainerResource {
         !state.present && state.networks.iter().all(|network| network.released())
     }
 
+    #[cfg(all(test, feature = "reusable-containers"))]
+    pub(crate) fn network_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .networks
+            .len()
+    }
+
     #[cfg(test)]
     pub(crate) async fn remove(&self) -> std::result::Result<(), ClientError> {
         self.removal().await.remove().await
@@ -203,6 +212,9 @@ impl ContainerResource {
             .any(|existing| existing.same_network(&network))
         {
             state.networks.push(Arc::new(network));
+        } else {
+            // Keep the original lease protected until the duplicate is gone.
+            drop(network);
         }
         Ok(())
     }

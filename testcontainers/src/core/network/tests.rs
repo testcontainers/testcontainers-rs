@@ -145,7 +145,7 @@ async fn failed_deletion_does_not_prevent_using_the_surviving_network() {
     assert!(lease.released());
     // Failed cleanup has no destructor retry, even if another operation owns
     // the name gate on this current-thread runtime.
-    let slot = lease.slot.slot.clone();
+    let slot = lease.slot.gate().clone();
     let gate = slot.lock().await;
     lease.release().await.unwrap();
     assert!(lease.try_release().await.unwrap());
@@ -191,7 +191,7 @@ async fn dropping_a_lease_is_passive_even_while_its_network_gate_is_held() {
         .await
         .unwrap()
         .unwrap();
-    let slot = lease.slot.slot.clone();
+    let slot = lease.slot.gate().clone();
     let gate = slot.lock().await;
     drop(lease);
     drop(gate);
@@ -202,10 +202,16 @@ async fn dropping_a_lease_is_passive_even_while_its_network_gate_is_held() {
 #[tokio::test]
 async fn replacing_an_externally_removed_network_does_not_lose_the_new_generation() {
     let created = Arc::new(AtomicUsize::new(0));
+    let deleting = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
     let docker = TestDocker::new({
         let created = created.clone();
+        let deleting = deleting.clone();
+        let release = release.clone();
         move |request| {
             let created = created.clone();
+            let deleting = deleting.clone();
+            let release = release.clone();
             async move {
                 if request.path.ends_with("/networks") { return Response::new(200, "[]"); }
                 if request.path.ends_with("/networks/create") {
@@ -213,6 +219,10 @@ async fn replacing_an_externally_removed_network_does_not_lose_the_new_generatio
                     return Response::new(201, serde_json::json!({"Id": format!("generation-{generation}"), "Warning": ""}).to_string());
                 }
                 if request.path.contains("/networks/generation-1") {
+                    if request.method == "DELETE" {
+                        deleting.notify_one();
+                        release.notified().await;
+                    }
                     return Response::new(404, r#"{"message":"removed externally"}"#);
                 }
                 if request.path.contains("/networks/generation-2") {
@@ -232,9 +242,20 @@ async fn replacing_an_externally_removed_network_does_not_lose_the_new_generatio
         .await
         .unwrap()
         .unwrap();
-    old.release().await.unwrap();
-    let borrower = NetworkLease::acquire("generations", docker.client.clone())
+    let removing = tokio::spawn(async move { old.release().await });
+    tokio::time::timeout(Duration::from_secs(5), deleting.notified())
         .await
+        .unwrap();
+    let borrower = tokio::time::timeout(
+        Duration::from_secs(2),
+        NetworkLease::acquire("generations", docker.client.clone()),
+    )
+    .await;
+    // Release cleanup before assertions so a regression cannot strand the test.
+    release.notify_one();
+    removing.await.unwrap().unwrap();
+    let borrower = borrower
+        .expect("old-ID deletion must not block replacement ownership")
         .unwrap()
         .unwrap();
     assert_eq!(created.load(Ordering::SeqCst), 2);
@@ -247,7 +268,7 @@ async fn replacing_an_externally_removed_network_does_not_lose_the_new_generatio
 }
 
 #[tokio::test]
-async fn managed_lookup_uses_local_ids_without_network_inspection() {
+async fn managed_lookup_respects_docker_resolution_of_known_prefixes() {
     let docker = TestDocker::new(|request| async move {
         if request.path.ends_with("/networks") {
             return Response::new(200, "[]");
@@ -255,14 +276,24 @@ async fn managed_lookup_uses_local_ids_without_network_inspection() {
         if request.path.ends_with("/networks/create") {
             return Response::new(201, r#"{"Id":"local-network-id","Warning":""}"#);
         }
+        if request.method == "GET" && request.path.contains("/networks/local-network-id") {
+            return Response::new(200, r#"{"Id":"local-network-id","Name":"local"}"#);
+        }
+        if request.method == "GET" && request.path.contains("/networks/local-network") {
+            return Response::new(200, r#"{"Id":"external-id","Name":"local-network"}"#);
+        }
         if request.method == "DELETE" {
             return Response::new(204, "");
         }
-        panic!("local lookup must not issue inspection: {}", request.path);
+        panic!(
+            "unknown selector must not issue inspection: {}",
+            request.path
+        );
     })
     .await;
     assert!(NetworkLease::managed("external", docker.client.clone())
         .await
+        .unwrap()
         .is_none());
     let owner = NetworkLease::acquire("local", docker.client.clone())
         .await
@@ -270,16 +301,63 @@ async fn managed_lookup_uses_local_ids_without_network_inspection() {
         .unwrap();
     let borrower = NetworkLease::managed("local-network-id", docker.client.clone())
         .await
+        .unwrap()
         .unwrap();
-    let short = NetworkLease::managed("local-network", docker.client.clone())
-        .await
-        .unwrap();
+    assert!(
+        NetworkLease::managed("local-network", docker.client.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
     owner.release().await.unwrap();
     borrower.release().await.unwrap();
-    short.release().await.unwrap();
     assert!(
         NetworkLease::managed("local-network-id", docker.client.clone())
             .await
+            .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn concurrent_last_slot_handles_retire_their_registry_entry() {
+    for iteration in 0..64 {
+        let key = NetworkKey {
+            docker_host: "retirement-test".into(),
+            name: iteration.to_string(),
+        };
+        let first = NetworkRegistry::slot(key.clone(), true).unwrap();
+        let id = format!("retired-{iteration}");
+        *first.gate().blocking_lock() = Some(CachedNetwork {
+            id: id.clone(),
+            network: Weak::new(),
+        });
+        NETWORKS
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ids
+            .insert((key.docker_host.clone(), id.clone()), key.name.clone());
+        let second = NetworkRegistry::slot(key.clone(), false).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let worker = std::thread::spawn({
+            let barrier = barrier.clone();
+            move || {
+                barrier.wait();
+                drop(first);
+            }
+        });
+        barrier.wait();
+        drop(second);
+        worker.join().unwrap();
+        assert!(NetworkRegistry::slot(key.clone(), false).is_none());
+        assert!(!NETWORKS
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ids
+            .contains_key(&(key.docker_host, id)));
+    }
 }

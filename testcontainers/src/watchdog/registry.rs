@@ -26,6 +26,7 @@ struct Entry {
 impl Entry {
     fn eligible(&self) -> bool {
         self.active_removals > 0
+            || !self.resource.container_present()
             || match self.startup {
                 Startup::Starting => self.resource.policy().remove_on_failed_start(),
                 Startup::Ready => self.resource.policy().remove_on_interrupt(),

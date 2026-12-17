@@ -280,7 +280,7 @@ impl ContainerCleanup {
 
     async fn remove(mut self) -> Result<()> {
         #[cfg(feature = "reusable-containers")]
-        crate::core::reuse::ReusableResources::reconcile_siblings(&self.resource).await;
+        crate::core::reuse::ReusableResources::reconcile_siblings(&self.resource);
         let resource = self.resource.clone();
         let removal = resource.removal().await;
         self.drain_logs().await;

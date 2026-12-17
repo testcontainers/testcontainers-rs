@@ -103,9 +103,6 @@ impl ReuseRequest {
             .run(client.inspect_optional(&self.name))
             .await??;
         let Some(existing) = inspected else {
-            self.deadline
-                .run(ReusableResources::reconcile(client, &self.name))
-                .await?;
             return Ok(None);
         };
         self.identity
@@ -197,7 +194,7 @@ impl ExistingContainer<'_> {
         networks: &NetworkAttachments,
     ) -> Result<()> {
         for name in networks.managed_names(self.primary_network) {
-            if let Some(lease) = NetworkLease::managed(name, resource.client().clone()).await {
+            if let Some(lease) = NetworkLease::managed(name, resource.client().clone()).await? {
                 if let Err(lease) = resource.retain_network(lease) {
                     // Shutdown already removed the borrowed container. Only this
                     // rejected lease needs rollback; accepted leases stay owned.
@@ -429,7 +426,10 @@ mod tests {
                 let deletes = deletes.clone();
                 async move {
                     if request.method == "GET" {
-                        return Response::new(200, "[]");
+                        if request.path.ends_with("/networks") {
+                            return Response::new(200, "[]");
+                        }
+                        return Response::new(200, r#"{"Id":"backend","Name":"backend"}"#);
                     }
                     if request.path.ends_with("/networks/create") {
                         let body: serde_json::Value =
@@ -483,7 +483,11 @@ mod tests {
         tokio::select! {
             biased;
             _ = &mut adoption => panic!("adoption must wait for the metrics gate"),
-            () = std::future::ready(()) => {},
+            () = async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while resource.network_count() == 0 { tokio::task::yield_now().await; }
+                }).await.unwrap();
+            } => {},
         }
         backend.release().await.unwrap();
         assert_eq!(backend_deletes.load(Ordering::SeqCst), 0);

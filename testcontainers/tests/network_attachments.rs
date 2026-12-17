@@ -746,20 +746,22 @@ async fn reusable_network_selected_by_full_id() -> anyhow::Result<()> {
             ..Default::default()
         })
         .await?;
-    let request = || {
-        let id = network.id.clone();
-        sleeper()
-            .with_reuse(ReuseDirective::Always)
-            .with_host_config_modifier(move |host| host.network_mode = Some(id.clone()))
-    };
     let result = async {
-        let first = request().start().await?;
-        let id = first.id().to_owned();
-        let acquired = request().start().await;
-        first.rm().await?;
-        let acquired = acquired?;
-        assert_eq!(acquired.id(), id);
-        acquired.rm().await?;
+        for selector in [network.id.clone(), network.id[..12].to_owned()] {
+            let request = || {
+                let id = selector.clone();
+                sleeper()
+                    .with_reuse(ReuseDirective::Always)
+                    .with_host_config_modifier(move |host| host.network_mode = Some(id.clone()))
+            };
+            let first = request().start().await?;
+            let id = first.id().to_owned();
+            let acquired = request().start().await;
+            first.rm().await?;
+            let acquired = acquired?;
+            assert_eq!(acquired.id(), id);
+            acquired.rm().await?;
+        }
         anyhow::Ok(())
     }
     .await;
@@ -794,20 +796,25 @@ async fn externally_removed_reusable_container_releases_old_network_ownership() 
     let replacement = request().start().await?;
     assert_ne!(replacement.id(), old_id);
     replacement.rm().await?;
-    let remaining = docker.inspect_network(&name, None).await;
-    if remaining.is_ok() {
-        docker.remove_network(&name).await?;
-    }
     if std::env::var("TESTCONTAINERS_COMMAND").is_ok_and(|value| value == "keep") {
-        assert!(remaining.is_ok());
+        docker.inspect_network(&name, None).await?;
+        docker.remove_network(&name).await?;
     } else {
-        assert!(matches!(
-            remaining,
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404,
-                ..
-            })
-        ));
+        // Historical ownership is reclaimed by an owned job independently of
+        // the replacement's removal, so wait for that job's observable result.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match docker.inspect_network(&name, None).await {
+                    Err(bollard::errors::Error::DockerResponseServerError {
+                        status_code: 404,
+                        ..
+                    }) => return anyhow::Ok(()),
+                    Err(error) => return Err(error.into()),
+                    Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await??;
     }
     Ok(())
 }

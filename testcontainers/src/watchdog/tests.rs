@@ -630,7 +630,11 @@ async fn completed_failed_removal_does_not_change_persistent_policy() {
     // Keep the second operation alive while watchdog queues a graceful stop.
     let queued = tokio::spawn({
         let resource = resource.clone();
-        async move { stop_and_remove(&[resource]).await }
+        async move {
+            let attempt = CleanupAttempt { resource };
+            attempt.stop().await;
+            attempt.remove().await
+        }
     });
     tokio::time::timeout(Duration::from_secs(2), stopping.notified())
         .await
@@ -644,21 +648,45 @@ async fn completed_failed_removal_does_not_change_persistent_policy() {
     assert!(container.rm().await.is_err());
     drop(second);
     release_stop.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(2), queued)
+    let dispatched = tokio::time::timeout(Duration::from_secs(2), queued)
         .await
         .unwrap()
         .unwrap();
+    assert!(
+        !dispatched,
+        "a skipped DELETE must not consume the phase's attempt"
+    );
     assert_eq!(
         deletes.load(Ordering::SeqCst),
         1,
         "queued watchdog removal must recheck policy after stop"
     );
+    let renewed = super::request_removal(&resource);
+    assert!(
+        CleanupAttempt {
+            resource: resource.clone()
+        }
+        .remove()
+        .await
+    );
+    drop(renewed);
+    assert_eq!(
+        deletes.load(Ordering::SeqCst),
+        2,
+        "a renewed request still receives an actual DELETE"
+    );
     let acquisition = resource.acquire().await.unwrap();
     let preserved = !eligible();
     drop(acquisition);
+    resource.confirm_removed().await.unwrap();
+    let absent_is_eligible = eligible();
     super::unregister(resource.key());
     assert!(
         preserved,
         "failed rm must restore persistent interrupt policy on reacquisition"
+    );
+    assert!(
+        absent_is_eligible,
+        "a confirmed-absent container must not preserve leftover network ownership"
     );
 }

@@ -489,16 +489,19 @@ async fn drop_does_not_wait_for_a_network_inspection_on_its_own_runtime() {
         let release = Arc::new(Semaphore::new(0));
         let created = Arc::new(AtomicUsize::new(0));
         let deleted_networks = Arc::new(AtomicUsize::new(0));
+        let deleted_containers = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
         let server = DockerApiServer::new({
         let inspecting = inspecting.clone();
         let release = release.clone();
         let created = created.clone();
         let deleted_networks = deleted_networks.clone();
+        let deleted_containers = deleted_containers.clone();
         move |request| {
             let inspecting = inspecting.clone();
             let release = release.clone();
             let created = created.clone();
             let deleted_networks = deleted_networks.clone();
+        let deleted_containers = deleted_containers.clone();
             async move {
                 if request.method == "GET" && request.path.contains("/networks/fixture-network-id") {
                     inspecting.notify_one();
@@ -516,6 +519,11 @@ async fn drop_does_not_wait_for_a_network_inspection_on_its_own_runtime() {
                     return Response::new(404, r#"{"message":"not created yet"}"#);
                 }
                 if request.method == "DELETE" {
+                    for (id, count) in deleted_containers.iter().enumerate() {
+                        if request.path.contains(&format!("/containers/fixture-container-{id}?")) {
+                            count.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
                     if request.path.contains("/networks/") {
                         deleted_networks.fetch_add(1, Ordering::SeqCst);
                     }
@@ -560,6 +568,13 @@ async fn drop_does_not_wait_for_a_network_inspection_on_its_own_runtime() {
         dropped.expect("Drop must return while another task holds the network gate");
         assert!(status.success());
         assert_eq!(deleted_networks.load(Ordering::SeqCst), 1);
+        for count in deleted_containers.iter() {
+            assert_eq!(
+                count.load(Ordering::SeqCst),
+                1,
+                "both container IDs must be deleted"
+            );
+        }
     }
 }
 

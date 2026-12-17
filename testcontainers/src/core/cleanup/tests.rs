@@ -363,4 +363,7 @@ async fn log_draining_stop_waits_for_an_active_reuse_acquisition() {
         !stopped_early,
         "STOP must be ordered with acquisition, including log draining"
     );
+    tokio::time::timeout(std::time::Duration::from_secs(1), stopping.notified())
+        .await
+        .expect("STOP must occur once acquisition ends");
 }

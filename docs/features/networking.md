@@ -94,7 +94,9 @@ named volumes supplied by the user nor bind mounts become library-owned.
 A primary attachment overridden by `with_host_config_modifier` is not created or
 retained by the application. If the replacement network is already managed by
 this library, the application shares its ownership; an external replacement stays
-externally owned. A sidecar retains its own network attachments independently.
+externally owned. Known selectors are resolved through Docker so that a network
+name cannot accidentally borrow ownership through an ID prefix. A sidecar retains
+its own network attachments independently.
 
 For `host-port-exposure`, the SSH sidecar uses the first configured network; the
 application can have additional attachments. The existing restrictions on host

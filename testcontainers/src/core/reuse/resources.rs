@@ -12,8 +12,32 @@ use crate::core::{
 
 #[derive(Default)]
 struct Registry {
-    resources: HashMap<ContainerKey, (String, Arc<ContainerResource>)>,
+    resources: HashMap<ContainerKey, Retained>,
     names: HashMap<(String, String), HashSet<String>>,
+}
+
+struct Retained {
+    name: String,
+    resource: Arc<ContainerResource>,
+    reconciling: bool,
+}
+
+/// Reset scheduling flags even if the caller runtime cancels the owned job.
+struct Reconciliation {
+    resources: Vec<Arc<ContainerResource>>,
+}
+
+impl Drop for Reconciliation {
+    fn drop(&mut self) {
+        let mut registry = ReusableResources::registry();
+        for resource in &self.resources {
+            if let Some(entry) = registry.resources.get_mut(resource.key()) {
+                if Arc::ptr_eq(&entry.resource, resource) {
+                    entry.reconciling = false;
+                }
+            }
+        }
+    }
 }
 
 static RESOURCES: OnceLock<Mutex<Registry>> = OnceLock::new();
@@ -41,7 +65,14 @@ impl ReusableResources {
                 .entry((key.docker_host.clone(), name.clone()))
                 .or_default()
                 .insert(key.id.clone());
-            registry.resources.insert(key, (name, resource))
+            registry.resources.insert(
+                key,
+                Retained {
+                    name,
+                    resource,
+                    reconciling: false,
+                },
+            )
         };
         drop(previous);
     }
@@ -53,15 +84,15 @@ impl ReusableResources {
                 docker_host: client.endpoint().to_owned(),
                 id: id.to_owned(),
             })
-            .map(|(_, resource)| resource.clone())
+            .map(|entry| entry.resource.clone())
     }
 
     pub(crate) fn forget(resource: &ContainerResource) {
         let removed = {
             let mut registry = Self::registry();
             let removed = registry.resources.remove(resource.key());
-            if let Some((name, _)) = &removed {
-                let name_key = (resource.key().docker_host.clone(), name.clone());
+            if let Some(entry) = &removed {
+                let name_key = (resource.key().docker_host.clone(), entry.name.clone());
                 if let Some(ids) = registry.names.get_mut(&name_key) {
                     ids.remove(resource.id());
                     if ids.is_empty() {
@@ -74,75 +105,91 @@ impl ReusableResources {
         drop(removed);
     }
 
-    /// Called while the request's existing name lock is held. Missing names do
-    /// not prove old IDs absent: Docker users may have renamed those containers.
-    pub(crate) async fn reconcile(client: &Client, name: &str) {
-        Self::reconcile_except(client, name, None).await
+    /// Schedule work on the caller's runtime; historical cleanup never delays
+    /// acquisition or explicit removal of the requested Docker container.
+    #[cfg(test)]
+    fn reconcile(client: &Client, name: &str) {
+        Self::schedule(client, name, None);
     }
 
-    /// Explicit removal can reclaim historical siblings without putting their
-    /// uncertain inspection or network cleanup on successful acquisition's path.
-    pub(crate) async fn reconcile_siblings(resource: &ContainerResource) {
+    pub(crate) fn reconcile_siblings(resource: &ContainerResource) {
         let name = Self::registry()
             .resources
             .get(resource.key())
-            .map(|(name, _)| name.clone());
+            .map(|entry| entry.name.clone());
         if let Some(name) = name {
-            Self::reconcile_except(resource.client(), &name, Some(resource.id())).await;
+            Self::schedule(resource.client(), &name, Some(resource.id()));
         }
     }
 
-    async fn reconcile_except(client: &Client, name: &str, excluded: Option<&str>) {
-        let resources: Vec<_> = {
-            let registry = Self::registry();
+    fn schedule(client: &Client, name: &str, excluded: Option<&str>) {
+        let resources = {
+            let mut registry = Self::registry();
             let name_key = (
                 client.endpoint().to_owned(),
                 normalize_name(name).to_owned(),
             );
-            registry
+            let ids: Vec<_> = registry
                 .names
                 .get(&name_key)
                 .into_iter()
                 .flatten()
                 .filter(|id| Some(id.as_str()) != excluded)
+                .cloned()
+                .collect();
+            ids.into_iter()
                 .filter_map(|id| {
-                    registry.resources.get(&ContainerKey {
+                    let entry = registry.resources.get_mut(&ContainerKey {
                         docker_host: name_key.0.clone(),
-                        id: id.clone(),
-                    })
-                })
-                .map(|(_, resource)| resource.clone())
-                .collect()
-        };
-        for resource in resources {
-            let absent = if resource.container_present() {
-                match client.inspect_optional(resource.id()).await {
-                    Ok(container) => container.is_none(),
-                    Err(error) => {
-                        log::warn!(
-                            "Could not reconcile reusable container {}: {error}",
-                            resource.id()
-                        );
-                        continue;
+                        id,
+                    })?;
+                    if entry.reconciling {
+                        return None;
                     }
-                }
-            } else {
-                true
-            };
-            if absent {
-                // Absence is already established. A network failure must not pin
-                // the absent container or stop creation of its replacement.
-                if let Err(error) = resource.confirm_removed().await {
-                    log::error!(
-                        "Failed to release networks of absent reusable container {}: {error}",
+                    entry.reconciling = true;
+                    Some(entry.resource.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        if resources.is_empty() {
+            return;
+        }
+        let reconciliation = Reconciliation { resources };
+        tokio::spawn(async move {
+            for resource in &reconciliation.resources {
+                Self::reconcile_resource(resource).await;
+            }
+        });
+    }
+
+    async fn reconcile_resource(resource: &Arc<ContainerResource>) {
+        let absent = if resource.container_present() {
+            match resource.client().inspect_optional(resource.id()).await {
+                Ok(container) => container.is_none(),
+                Err(error) => {
+                    log::warn!(
+                        "Could not reconcile reusable container {}: {error}",
                         resource.id()
                     );
+                    return;
                 }
-                Self::forget(&resource);
-                #[cfg(feature = "watchdog")]
-                if resource.ownership_released() {
-                    crate::watchdog::unregister(resource.key());
-                }
+            }
+        } else {
+            true
+        };
+        if absent {
+            // Absence is already established. A network failure must not pin
+            // the absent container or stop creation of its replacement.
+            if let Err(error) = resource.confirm_removed().await {
+                log::error!(
+                    "Failed to release networks of absent reusable container {}: {error}",
+                    resource.id()
+                );
+            }
+            Self::forget(resource);
+            #[cfg(feature = "watchdog")]
+            if resource.ownership_released() {
+                crate::watchdog::unregister(resource.key());
             }
         }
     }
@@ -155,6 +202,23 @@ mod tests {
         core::cleanup::CleanupPolicy,
         test_support::{Response, TestDocker},
     };
+
+    async fn wait_for_reconciliation(resource: &ContainerResource) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let active = ReusableResources::registry()
+                    .resources
+                    .get(resource.key())
+                    .is_some_and(|entry| entry.reconciling);
+                if !active {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn unconfirmed_absence_keeps_retained_ownership() {
@@ -171,7 +235,8 @@ mod tests {
                 Vec::new(),
             );
             ReusableResources::retain("original-name", resource.clone());
-            ReusableResources::reconcile(&docker.client, "original-name").await;
+            ReusableResources::reconcile(&docker.client, "original-name");
+            wait_for_reconciliation(&resource).await;
             assert!(Arc::ptr_eq(
                 &ReusableResources::get(&docker.client, resource.id()).unwrap(),
                 &resource
@@ -202,11 +267,116 @@ mod tests {
         );
         ReusableResources::retain("same-name", old.clone());
         ReusableResources::retain("same-name", current.clone());
-        ReusableResources::reconcile_siblings(&current).await;
+        ReusableResources::reconcile_siblings(&current);
+        wait_for_reconciliation(&old).await;
         assert!(!old.container_present());
         assert!(ReusableResources::get(&docker.client, old.id()).is_none());
         assert!(current.container_present());
         assert!(ReusableResources::get(&docker.client, current.id()).is_some());
         ReusableResources::forget(&current);
+    }
+
+    #[tokio::test]
+    async fn overlapping_reconciliation_does_not_duplicate_in_flight_work() {
+        let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let docker = TestDocker::new({
+            let release = release.clone();
+            move |_| {
+                let sent = sent.clone();
+                let release = release.clone();
+                async move {
+                    sent.send(()).unwrap();
+                    release.acquire().await.unwrap().forget();
+                    Response::new(200, r#"{"Id":"busy-id"}"#)
+                }
+            }
+        })
+        .await;
+        let resource = ContainerResource::new(
+            "busy-id".into(),
+            docker.client.clone(),
+            CleanupPolicy::Persistent,
+            Vec::new(),
+        );
+        ReusableResources::retain("busy-name", resource.clone());
+        ReusableResources::reconcile(&docker.client, "busy-name");
+        requests.recv().await.unwrap();
+        ReusableResources::reconcile(&docker.client, "busy-name");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), requests.recv())
+                .await
+                .is_err()
+        );
+        release.add_permits(1);
+        wait_for_reconciliation(&resource).await;
+        ReusableResources::reconcile(&docker.client, "busy-name");
+        tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        release.add_permits(1);
+        wait_for_reconciliation(&resource).await;
+        ReusableResources::forget(&resource);
+    }
+
+    #[tokio::test]
+    async fn explicit_rm_does_not_wait_for_historical_inspection() {
+        let inspecting = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let deleting = Arc::new(tokio::sync::Notify::new());
+        let docker = TestDocker::new({
+            let (inspecting, release, deleting) =
+                (inspecting.clone(), release.clone(), deleting.clone());
+            move |request| {
+                let (inspecting, release, deleting) =
+                    (inspecting.clone(), release.clone(), deleting.clone());
+                async move {
+                    if request.path.contains("/containers/old-id/json") {
+                        inspecting.notify_one();
+                        release.notified().await;
+                        return Response::new(200, r#"{"Id":"old-id"}"#);
+                    }
+                    assert!(request.path.contains("/containers/current-id?"));
+                    assert_eq!(request.method, "DELETE");
+                    deleting.notify_one();
+                    Response::new(204, "")
+                }
+            }
+        })
+        .await;
+        let old = ContainerResource::new(
+            "old-id".into(),
+            docker.client.clone(),
+            CleanupPolicy::Persistent,
+            Vec::new(),
+        );
+        let current = ContainerResource::new(
+            "current-id".into(),
+            docker.client.clone(),
+            CleanupPolicy::Persistent,
+            Vec::new(),
+        );
+        ReusableResources::retain("same-name", old.clone());
+        ReusableResources::retain("same-name", current.clone());
+        let container = crate::ContainerAsync::construct(
+            current,
+            crate::GenericImage::new("unused", "tag").into(),
+            #[cfg(feature = "host-port-exposure")]
+            None,
+        );
+        let removal = tokio::spawn(container.rm());
+        let historical =
+            tokio::time::timeout(std::time::Duration::from_secs(5), inspecting.notified()).await;
+        let deleted =
+            tokio::time::timeout(std::time::Duration::from_secs(1), deleting.notified()).await;
+        // Always unblock history before assertions, including on regression.
+        release.notify_one();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), removal).await;
+        wait_for_reconciliation(&old).await;
+        ReusableResources::forget(&old);
+        historical.expect("historical inspection must have started");
+        deleted.expect("current DELETE must proceed while historical inspection is pending");
+        result.unwrap().unwrap().unwrap();
     }
 }

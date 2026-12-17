@@ -12,6 +12,7 @@ flowchart TD
     Startup[Created-container guard] -->|Arc until initialized|Resource
     Reuse[ReusableResources - optional feature] -->|Arc across handle drops|Resource
     Watchdog[Watchdog registry - optional feature] -->|Arc for signal cleanup|Resource
+    Task[Owned cleanup or reconciliation task] -->|Arc until work finishes|Resource
     Resource --> LeaseA[Network lease A]
     Other[Another container resource] --> LeaseB[Network lease B]
     LeaseA -->|Arc|Network[Shared network metadata]
@@ -24,7 +25,7 @@ leases. It knows how to remove that container and release ownership. It does not
 register itself globally, find reusable containers, drain logs, or manage runtimes.
 Its constructor has no registry side effects. Existing-container adoption registers
 that resource before gathering leases, and publishes each lease immediately.
-Cancellation preserves this borrowed container's ownership; a later acquisition
+Cancellation preserves leases already acquired for this borrowed container; a later acquisition
 fills missing leases without duplicating existing ownership.
 
 `ContainerAsync` holds the image and log-consumer task. Its cleanup orchestration
@@ -33,12 +34,19 @@ guards cover preparation and initialization failures. Resource and network metad
 have passive destructors; only the orchestration guards invoke cleanup.
 
 `ReusableResources` retains resources by endpoint/ID and indexes their requested
-names. The existing reuse name lock covers lookup, reconciliation and startup.
-The canonical name is inspected first. Historical reconciliation runs on a name
-miss, or during explicit asynchronous removal while the current owner still holds
-its leases. A slow old ID cannot block an available matched container.
-When Docker no longer has an old ID, its leases are released. A missing name alone is insufficient: an externally renamed container still owns
-its networks. This check is scoped to the requested name, not a global scan.
+names. The existing reuse name lock covers lookup and startup; reconciliation is
+independent of that lock.
+The canonical name is inspected without historical cleanup on its critical path.
+After a replacement has its Docker ID and network ownership, or when explicit
+removal begins, storage schedules an owned reconciliation task on the caller's
+runtime. Each retained resource has at most one such check in flight. Its guard
+resets scheduling state on completion or cancellation; no separate runtime or
+persistent retry queue is involved.
+
+Slow historical inspection cannot delay the requested CREATE or DELETE. Ownership
+of an old ID is released only after Docker confirms absence. An externally renamed
+live container keeps its leases. Reconciliation is scoped to the requested name,
+not a global scan, and its runtime must remain driven for it to finish.
 
 The watchdog registry contains only optional signal-time policy and startup
 coordination. Default builds have no container registry or shutdown admission.
@@ -62,13 +70,15 @@ tests find the same managed network without assigning one test ownership of it.
 Network deletion is best effort. A failure is returned by `rm()` and logged by
 Drop cleanup. It is not retained as retry work, and a later start does not inherit
 that error: it inspects Docker and can use a surviving network as external.
-External networks, volumes and bind mounts are never adopted for deletion.
+Deletion of an older network generation uses its ID without holding the current
+generation's name gate. External networks, volumes and bind mounts are never adopted for deletion.
 
 Cancelling an `rm()` waiter does not cancel its owned cleanup task. That task's
 runtime must remain running. Drop uses the existing async-drop bridge. A busy
 network name gate is handed off to a task on the caller's runtime rather than
 waiting for work on its blocked thread. That runtime must resume for deferred
-network cleanup to finish. No new runtime or background cleanup worker is introduced.
+network cleanup to finish. All new tasks use existing Tokio runtimes; no separate
+runtime or worker thread is added.
 
 ## Synchronization
 
@@ -84,7 +94,9 @@ network cleanup to finish. No new runtime or background cleanup worker is introd
 
 Unrelated networks and containers have independent operation locks. No global
 mutex spans Docker I/O, test execution, or log delivery. Endpoint identity is
-fixed when the client connects.
+fixed when the client connects. Known managed selectors are checked against
+Docker's resolved ID; unknown external selectors are passed through. Inspection
+of managed networks requires the corresponding Docker API permission.
 
 ## Optional watchdog
 

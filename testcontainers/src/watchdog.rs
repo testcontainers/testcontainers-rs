@@ -212,7 +212,8 @@ async fn drain(force: bool) {
                     if !force {
                         attempt.stop().await;
                     }
-                    attempt.remove().await;
+                    let dispatched = attempt.remove().await;
+                    (attempt.resource.key().clone(), dispatched)
                 });
             }
         }
@@ -222,7 +223,13 @@ async fn drain(force: bool) {
         // Keep polling new registrations while previous Docker requests are
         // pending. Each resource gets one attempt per graceful/force phase.
         tokio::select! {
-            _ = pending.next(), if !pending.is_empty() => {},
+            completed = pending.next(), if !pending.is_empty() => {
+                if let Some((key, false)) = completed {
+                    // Eligibility expired before dispatch. A later explicit rm
+                    // still deserves this phase's actual removal attempt.
+                    attempted.remove(&key);
+                }
+            },
             () = registry::wait_for_change() => {},
         }
     }
@@ -263,12 +270,12 @@ impl CleanupAttempt {
         }
     }
 
-    async fn remove(&self) {
+    async fn remove(&self) -> bool {
         let resource = &self.resource;
         // A queued attempt may outlive the explicit rm that made a persistent
         // resource eligible, especially while awaiting a graceful stop.
         if !registry::eligible(resource.key()) {
-            return;
+            return false;
         }
         match resource.try_remove().await {
             Ok(true) => {}
@@ -288,6 +295,7 @@ impl CleanupAttempt {
         if resource.ownership_released() {
             unregister(resource.key());
         }
+        true
     }
 }
 
