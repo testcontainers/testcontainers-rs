@@ -377,25 +377,22 @@ impl NetworkRegistry {
         })
     }
 
-    fn managed_slot(key: NetworkKey) -> Option<(SlotHandle, Option<String>)> {
+    fn managed_slot(key: NetworkKey) -> Option<SlotHandle> {
         let registry = NETWORKS
             .get_or_init(StdMutex::default)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(slot) = registry.slots.get(&key) {
-            return Some((
-                SlotHandle {
-                    key,
-                    slot: Some(slot.clone()),
-                },
-                None,
-            ));
+            return Some(SlotHandle {
+                key,
+                slot: Some(slot.clone()),
+            });
         }
         let exact = registry
             .ids
             .get(&(key.docker_host.clone(), key.name.clone()))
-            .map(|name| (key.name.clone(), name.clone()));
-        let (id, name) = if let Some(exact) = exact {
+            .cloned();
+        let name = if let Some(exact) = exact {
             exact
         } else {
             if key.name.is_empty() {
@@ -405,21 +402,18 @@ impl NetworkRegistry {
                 .ids
                 .iter()
                 .filter(|((host, id), _)| host == &key.docker_host && id.starts_with(&key.name));
-            let ((_, id), name) = matches.next()?;
-            (id.clone(), name.clone())
+            let (_, name) = matches.next()?;
+            name.clone()
         };
         let key = NetworkKey {
             docker_host: key.docker_host,
             name,
         };
         let slot = registry.slots.get(&key)?.clone();
-        Some((
-            SlotHandle {
-                key,
-                slot: Some(slot),
-            },
-            Some(id),
-        ))
+        Some(SlotHandle {
+            key,
+            slot: Some(slot),
+        })
     }
 }
 
@@ -554,18 +548,10 @@ impl NetworkLease {
         name: &str,
         client: Arc<Client>,
     ) -> Result<Option<Self>, ClientError> {
-        let Some((slot, expected_id)) =
-            NetworkRegistry::managed_slot(Self::key(name.to_owned(), &client))
-        else {
+        let Some(slot) = NetworkRegistry::managed_slot(Self::key(name.to_owned(), &client)) else {
             return Ok(None);
         };
         let current = slot.gate().lock().await;
-        let Some(cached) = current.as_ref() else {
-            return Ok(None);
-        };
-        if expected_id.as_ref().is_some_and(|id| id != &cached.id) {
-            return Ok(None);
-        }
         // Docker resolves exact names before ID prefixes. A local prefix alone
         // must not lend ownership of a different, externally named network.
         let inspected = match client.inspect_network(name).await {
@@ -576,7 +562,7 @@ impl NetworkLease {
             })) => return Ok(None),
             Err(error) => return Err(error),
         };
-        if inspected.id.as_deref() != Some(&cached.id) {
+        if inspected.id.as_deref() != current.as_ref().map(|cached| cached.id.as_str()) {
             // Several cached IDs may share a prefix even after Docker removes
             // one of them. Resolve authoritatively, then borrow that generation.
             let Some(id) = inspected.id else {
@@ -599,7 +585,7 @@ impl NetworkLease {
                 slot: resolved,
             }));
         }
-        let Some(network) = cached.network.upgrade() else {
+        let Some(network) = current.as_ref().and_then(|cached| cached.network.upgrade()) else {
             return Ok(None);
         };
         drop(current);
@@ -659,16 +645,21 @@ impl NetworkLease {
         &self,
         mut current: tokio::sync::MutexGuard<'_, Option<CachedNetwork>>,
     ) -> Result<(), ClientError> {
-        let Some((network, is_current)) = self.release_locked(&mut current) else {
+        let Some((network, is_current)) = self.release_locked(&current) else {
             return Ok(());
         };
         if !is_current {
             drop(current);
+            return network.remove().await;
         }
-        network.remove().await
+        // Keep ID aliases discoverable until DELETE settles so modifier starts
+        // by full ID or prefix wait on this same gate instead of bypassing it.
+        let result = network.remove().await;
+        self.slot.update(&mut current, None);
+        result
     }
 
-    fn release_locked(&self, current: &mut Option<CachedNetwork>) -> Option<(Network, bool)> {
+    fn release_locked(&self, current: &Option<CachedNetwork>) -> Option<(Network, bool)> {
         let network = self
             .state
             .lock()
@@ -680,9 +671,6 @@ impl NetworkLease {
                 .is_some_and(|cached| Weak::ptr_eq(&cached.network, &Arc::downgrade(network)))
         });
         let network = network.and_then(Arc::into_inner)?;
-        if is_current {
-            self.slot.update(current, None);
-        }
         Some((network, is_current))
     }
 }

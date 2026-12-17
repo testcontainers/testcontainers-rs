@@ -128,6 +128,8 @@ later start; a surviving network can be used as an externally owned network.
 Historical records for externally removed reusable containers are checked in owned
 tasks on the existing runtime. They do not delay the requested start or removal,
 and their network cleanup may finish later. The runtime must remain running.
+A later start using the same managed network waits for its active deletion
+attempt to finish; unrelated networks proceed independently.
 The watchdog feature is optional; ordinary `Drop`, `rm()`, and shared-network
 ownership do not depend on it.
 

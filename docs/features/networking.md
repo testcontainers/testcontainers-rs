@@ -90,6 +90,8 @@ earlier process remain externally owned and are not removed automatically.
 removes the container, but leaves networks preserved by `keep`. Network deletion
 is best effort; a failed attempt does not block subsequent starts using the surviving network, which is then treated as externally owned. Neither
 named volumes supplied by the user nor bind mounts become library-owned.
+A start using a managed network whose deletion is in progress waits for that
+attempt to finish. Unrelated networks proceed independently.
 
 A primary attachment overridden by `with_host_config_modifier` is not created or
 retained by the application. If the replacement network is already managed by

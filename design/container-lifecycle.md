@@ -71,7 +71,11 @@ Network deletion is best effort. A failure is returned by `rm()` and logged by
 Drop cleanup. It is not retained as retry work, and a later start does not inherit
 that error: it inspects Docker and can use a surviving network as external.
 Deletion of an older network generation uses its ID without holding the current
-generation's name gate. External networks, volumes and bind mounts are never adopted for deletion.
+generation's name gate. A current-generation deletion keeps its name gate and
+ID aliases until the attempt settles, so name, full-ID and prefix lookups cannot
+adopt that network mid-deletion. Starts using this same network may wait;
+unrelated networks remain independent. External networks, volumes and bind mounts
+are never adopted for deletion.
 
 Cancelling an `rm()` waiter does not cancel its owned cleanup task. That task's
 runtime must remain running. Drop uses the existing async-drop bridge. A busy
