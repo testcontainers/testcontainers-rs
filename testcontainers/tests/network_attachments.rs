@@ -89,6 +89,59 @@ fn sleeper() -> testcontainers::ContainerRequest<GenericImage> {
     GenericImage::new("alpine", "3").with_cmd(["sleep", "120"])
 }
 
+fn keep_resources() -> bool {
+    std::env::var("TESTCONTAINERS_COMMAND").is_ok_and(|value| value == "keep")
+}
+
+/// Assert policy first, then explicitly remove resources preserved by Keep.
+async fn assert_network_cleanup(docker: &bollard::Docker, name: &str) -> anyhow::Result<()> {
+    let remaining = docker.inspect_network(name, None).await;
+    if keep_resources() {
+        docker.remove_network(name).await?;
+        assert!(remaining.is_ok(), "Keep must preserve network {name}");
+    } else {
+        assert!(
+            matches!(
+                remaining,
+                Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404,
+                    ..
+                })
+            ),
+            "Remove must delete network {name}: {remaining:?}"
+        );
+    }
+    Ok(())
+}
+
+async fn assert_failed_container_cleanup(
+    docker: &bollard::Docker,
+    name: &str,
+) -> anyhow::Result<()> {
+    let remaining = docker.inspect_container(name, None).await;
+    if keep_resources() {
+        docker
+            .remove_container(
+                name,
+                Some(bollard::query_parameters::RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        assert!(remaining.is_ok(), "Keep must preserve the failed container");
+    } else {
+        assert!(matches!(
+            remaining,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })
+        ));
+    }
+    Ok(())
+}
+
 async fn lookup(container: &ContainerAsync<GenericImage>, alias: &str) -> anyhow::Result<bool> {
     let result = container
         .exec(
@@ -142,14 +195,8 @@ async fn aliases_are_scoped_to_each_network_and_all_networks_are_kept_alive() ->
         .is_ok());
     peer_a.rm().await?;
     peer_b.rm().await?;
-    assert!(docker
-        .inspect_network(&a, None::<bollard::query_parameters::InspectNetworkOptions>)
-        .await
-        .is_err());
-    assert!(docker
-        .inspect_network(&b, None::<bollard::query_parameters::InspectNetworkOptions>)
-        .await
-        .is_err());
+    assert_network_cleanup(&docker, &a).await?;
+    assert_network_cleanup(&docker, &b).await?;
     Ok(())
 }
 
@@ -190,21 +237,18 @@ async fn externally_created_network_is_not_removed() -> anyhow::Result<()> {
 async fn failed_start_cleans_all_created_networks() -> anyhow::Result<()> {
     let a = network_name("failed-a");
     let b = network_name("failed-b");
+    let container_name = network_name("failed-container");
     let result = GenericImage::new("alpine", "3")
         .with_entrypoint("/does-not-exist")
+        .with_container_name(&container_name)
         .with_networks([&a, &b])
         .start()
         .await;
     assert!(result.is_err());
     let docker = docker_client_instance().await?;
+    assert_failed_container_cleanup(&docker, &container_name).await?;
     for name in [&a, &b] {
-        assert!(docker
-            .inspect_network(
-                name,
-                None::<bollard::query_parameters::InspectNetworkOptions>
-            )
-            .await
-            .is_err());
+        assert_network_cleanup(&docker, name).await?;
     }
     Ok(())
 }
@@ -301,18 +345,7 @@ async fn named_reuse_rejects_network_configuration_changes_without_rewiring() ->
         })
     ));
     for network in [&a, &b] {
-        assert!(matches!(
-            docker
-                .inspect_network(
-                    network,
-                    None::<bollard::query_parameters::InspectNetworkOptions>
-                )
-                .await,
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404,
-                ..
-            })
-        ));
+        assert_network_cleanup(&docker, network).await?;
     }
     Ok(())
 }
@@ -382,18 +415,7 @@ async fn unnamed_reuse_includes_networks_and_aliases_in_identity() -> anyhow::Re
     assert!(aliases.iter().any(|alias| alias == "extra"));
     assert!(!aliases.iter().any(|alias| alias == "changed"));
     for network in [&a, &b, &c] {
-        assert!(matches!(
-            docker
-                .inspect_network(
-                    network,
-                    None::<bollard::query_parameters::InspectNetworkOptions>
-                )
-                .await,
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404,
-                ..
-            })
-        ));
+        assert_network_cleanup(&docker, network).await?;
     }
     Ok(())
 }
@@ -463,6 +485,8 @@ async fn host_config_modifier_can_override_the_primary_network() -> anyhow::Resu
     );
     unchanged.rm().await?;
     owner.rm().await?;
+    assert_network_cleanup(&docker, &original).await?;
+    assert_network_cleanup(&docker, &replacement).await?;
     Ok(())
 }
 
@@ -498,6 +522,8 @@ async fn selecting_a_secondary_attachment_preserves_its_aliases() -> anyhow::Res
         .iter()
         .any(|alias| alias == "logs"));
     container.rm().await?;
+    assert_network_cleanup(&docker, &b).await?;
+    assert_network_cleanup(&docker, &c).await?;
     Ok(())
 }
 
@@ -540,13 +566,7 @@ async fn reusable_networks_survive_stopped_handle_drop_and_are_released_by_rm() 
         );
         assert!(same_container);
         for network in [&a, &b] {
-            assert!(matches!(
-                docker.inspect_network(network, None).await,
-                Err(bollard::errors::Error::DockerResponseServerError {
-                    status_code: 404,
-                    ..
-                })
-            ));
+            assert_network_cleanup(&docker, network).await?;
         }
     }
     Ok(())
@@ -583,13 +603,7 @@ async fn shared_network_is_retained_until_the_last_reusable_container_is_removed
     first_request().start().await?.rm().await?;
     assert!(docker.inspect_network(&name, None).await.is_ok());
     second_request().start().await?.rm().await?;
-    assert!(matches!(
-        docker.inspect_network(&name, None).await,
-        Err(bollard::errors::Error::DockerResponseServerError {
-            status_code: 404,
-            ..
-        })
-    ));
+    assert_network_cleanup(&docker, &name).await?;
     Ok(())
 }
 
@@ -598,27 +612,36 @@ async fn shared_network_is_retained_until_the_last_reusable_container_is_removed
 async fn failed_reusable_start_does_not_retain_managed_networks() -> anyhow::Result<()> {
     use std::time::Duration;
 
-    use testcontainers::{core::WaitFor, ReuseDirective};
+    use testcontainers::{
+        core::{error::WaitContainerError, WaitFor},
+        ReuseDirective,
+    };
 
     let docker = docker_client_instance().await?;
     for directive in [ReuseDirective::CurrentSession, ReuseDirective::Always] {
         let name = network_name("failed-reusable");
+        let container_name = network_name("failed-reusable-container");
         let result = GenericImage::new("alpine", "3")
             .with_wait_for(WaitFor::message_on_stdout("never printed"))
-            .with_cmd(["sleep", "120"])
+            .with_cmd(["echo", "startup finished"])
             .with_network(&name)
             .with_reuse(directive)
-            .with_startup_timeout(Duration::from_millis(500))
+            .with_container_name(&container_name)
+            .with_startup_timeout(Duration::from_secs(120))
             .start()
             .await;
-        assert!(result.is_err());
-        assert!(matches!(
-            docker.inspect_network(&name, None).await,
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404,
-                ..
-            })
-        ));
+        assert!(
+            matches!(
+                &result,
+                Err(TestcontainersError::WaitContainer(
+                    WaitContainerError::WaitLog(_)
+                ))
+            ),
+            "startup must fail on log EOF after creation: {:?}",
+            result.as_ref().err()
+        );
+        assert_failed_container_cleanup(&docker, &container_name).await?;
+        assert_network_cleanup(&docker, &name).await?;
     }
     Ok(())
 }
@@ -654,13 +677,7 @@ async fn independent_parallel_containers_share_one_network_until_the_last_owner(
     }
     assert_eq!(docker.inspect_network(&name, None).await?.id, initial);
     last.rm().await?;
-    assert!(matches!(
-        docker.inspect_network(&name, None).await,
-        Err(bollard::errors::Error::DockerResponseServerError {
-            status_code: 404,
-            ..
-        })
-    ));
+    assert_network_cleanup(&docker, &name).await?;
     Ok(())
 }
 
@@ -715,20 +732,7 @@ async fn reusable_modifier_owns_the_effective_network_and_does_not_create_unused
         );
         assert!(same);
         if managed_primary {
-            let remaining = docker.inspect_network(&effective, None).await;
-            let keep = std::env::var("TESTCONTAINERS_COMMAND").is_ok_and(|value| value == "keep");
-            if keep {
-                docker.remove_network(&effective).await?;
-                assert!(remaining.is_ok());
-            } else {
-                assert!(matches!(
-                    remaining,
-                    Err(bollard::errors::Error::DockerResponseServerError {
-                        status_code: 404,
-                        ..
-                    })
-                ));
-            }
+            assert_network_cleanup(&docker, &effective).await?;
         }
     }
     Ok(())
