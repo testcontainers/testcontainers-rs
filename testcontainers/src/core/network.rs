@@ -194,7 +194,7 @@ impl NetworkAttachments {
             }
         }
         if let Some(primary) = self.additional_primary(primary) {
-            if let Some(guard) = NetworkLease::managed(primary, client.clone()).await? {
+            if let Some(guard) = NetworkLease::managed(primary, client.clone()).await {
                 guards.push(Arc::new(guard));
             }
         }
@@ -202,23 +202,13 @@ impl NetworkAttachments {
     }
 
     #[cfg(feature = "reusable-containers")]
-    pub(crate) async fn managed(
-        &self,
-        client: &Arc<Client>,
-        primary: Option<&str>,
-    ) -> Result<Vec<Arc<NetworkLease>>, ClientError> {
-        let mut guards = Vec::new();
-        for network in self.effective(primary) {
-            if let Some(guard) = NetworkLease::managed(&network.name, client.clone()).await? {
-                guards.push(Arc::new(guard));
-            }
-        }
-        if let Some(primary) = self.additional_primary(primary) {
-            if let Some(guard) = NetworkLease::managed(primary, client.clone()).await? {
-                guards.push(Arc::new(guard));
-            }
-        }
-        Ok(guards)
+    pub(crate) fn managed_names<'a>(
+        &'a self,
+        primary: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        self.effective(primary)
+            .map(NetworkAttachment::name)
+            .chain(self.additional_primary(primary))
     }
     pub(crate) fn configure_network_mode(&self, config: &mut bollard::models::ContainerCreateBody) {
         if let Some(first) = self.0.first() {
@@ -317,9 +307,16 @@ struct NetworkKey {
     name: String,
 }
 
+#[derive(Debug)]
+struct CachedNetwork {
+    id: String,
+    network: Weak<Network>,
+}
+
 #[derive(Default)]
 struct NetworkRegistry {
-    slots: HashMap<NetworkKey, Arc<Mutex<Weak<Network>>>>,
+    slots: HashMap<NetworkKey, Arc<Mutex<Option<CachedNetwork>>>>,
+    ids: HashMap<(String, String), String>,
 }
 
 static NETWORKS: OnceLock<StdMutex<NetworkRegistry>> = OnceLock::new();
@@ -327,7 +324,7 @@ static NETWORKS: OnceLock<StdMutex<NetworkRegistry>> = OnceLock::new();
 #[derive(Debug)]
 struct SlotHandle {
     key: NetworkKey,
-    slot: Arc<Mutex<Weak<Network>>>,
+    slot: Arc<Mutex<Option<CachedNetwork>>>,
 }
 
 impl NetworkRegistry {
@@ -343,6 +340,72 @@ impl NetworkRegistry {
         };
         Some(SlotHandle { key, slot })
     }
+
+    fn managed_slot(key: NetworkKey) -> Option<(SlotHandle, Option<String>)> {
+        let registry = NETWORKS
+            .get_or_init(StdMutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = registry.slots.get(&key) {
+            return Some((
+                SlotHandle {
+                    key,
+                    slot: slot.clone(),
+                },
+                None,
+            ));
+        }
+        let exact = registry
+            .ids
+            .get(&(key.docker_host.clone(), key.name.clone()))
+            .map(|name| (key.name.clone(), name.clone()));
+        let (id, name) = if let Some(exact) = exact {
+            exact
+        } else {
+            if key.name.is_empty() {
+                return None;
+            }
+            let mut matches = registry
+                .ids
+                .iter()
+                .filter(|((host, id), _)| host == &key.docker_host && id.starts_with(&key.name));
+            let ((_, id), name) = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            (id.clone(), name.clone())
+        };
+        let key = NetworkKey {
+            docker_host: key.docker_host,
+            name,
+        };
+        let slot = registry.slots.get(&key)?.clone();
+        Some((SlotHandle { key, slot }, Some(id)))
+    }
+}
+
+impl SlotHandle {
+    fn update(&self, current: &mut Option<CachedNetwork>, network: Option<&Arc<Network>>) {
+        let mut registry = NETWORKS
+            .get_or_init(StdMutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(previous) = current.take() {
+            registry
+                .ids
+                .remove(&(self.key.docker_host.clone(), previous.id));
+        }
+        if let Some(network) = network {
+            registry.ids.insert(
+                (self.key.docker_host.clone(), network.id.clone()),
+                self.key.name.clone(),
+            );
+            *current = Some(CachedNetwork {
+                id: network.id.clone(),
+                network: Arc::downgrade(network),
+            });
+        }
+    }
 }
 
 impl Drop for SlotHandle {
@@ -351,14 +414,21 @@ impl Drop for SlotHandle {
             .get_or_init(StdMutex::default)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Owners and waiters retain the slot. No I/O or registry scan in Drop.
-        if Arc::strong_count(&self.slot) == 2
-            && self
-                .slot
-                .try_lock()
-                .is_ok_and(|network| network.strong_count() == 0)
-        {
-            registry.slots.remove(&self.key);
+        // Owners and waiters retain the slot. Retirement removes both keys in O(1).
+        if Arc::strong_count(&self.slot) == 2 {
+            if let Ok(current) = self.slot.try_lock() {
+                if current
+                    .as_ref()
+                    .is_none_or(|cached| cached.network.strong_count() == 0)
+                {
+                    if let Some(cached) = &*current {
+                        registry
+                            .ids
+                            .remove(&(self.key.docker_host.clone(), cached.id.clone()));
+                    }
+                    registry.slots.remove(&self.key);
+                }
+            }
         }
     }
 }
@@ -392,21 +462,22 @@ impl NetworkLease {
         let slot = NetworkRegistry::slot(Self::key(name.into(), &client), true)
             .expect("slot creation is enabled");
         let mut current = slot.slot.lock().await;
-        let cached = if let Some(network) = current.upgrade() {
-            match client.inspect_network(&network.id).await {
-                Ok(_) => Some(network),
-                Err(ClientError::InspectNetwork(BollardError::DockerResponseServerError {
-                    status_code: 404,
-                    ..
-                })) => {
-                    *current = Weak::new();
-                    None
+        let cached =
+            if let Some(network) = current.as_ref().and_then(|cached| cached.network.upgrade()) {
+                match client.inspect_network(&network.id).await {
+                    Ok(_) => Some(network),
+                    Err(ClientError::InspectNetwork(BollardError::DockerResponseServerError {
+                        status_code: 404,
+                        ..
+                    })) => {
+                        slot.update(&mut current, None);
+                        None
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         let network = if let Some(network) = cached {
             network
         } else {
@@ -419,7 +490,7 @@ impl NetworkLease {
                 id,
                 client,
             });
-            *current = Arc::downgrade(&network);
+            slot.update(&mut current, Some(&network));
             network
         };
         drop(current);
@@ -430,37 +501,36 @@ impl NetworkLease {
     }
 
     /// Existing containers may share managed ownership, but never create networks.
-    async fn managed(name: &str, client: Arc<Client>) -> Result<Option<Self>, ClientError> {
-        let key = Self::key(name.to_owned(), &client);
-        let slot = if let Some(slot) = NetworkRegistry::slot(key, false) {
-            slot
-        } else {
-            // Docker accepts a network ID in NetworkMode; the cache is keyed by name.
-            let inspected = match client.inspect_network(name).await {
-                Ok(inspected) => inspected,
-                Err(ClientError::InspectNetwork(BollardError::DockerResponseServerError {
-                    status_code: 404,
-                    ..
-                })) => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            let Some(name) = inspected.name else {
-                return Ok(None);
-            };
-            let Some(slot) = NetworkRegistry::slot(Self::key(name, &client), false) else {
-                return Ok(None);
-            };
-            slot
-        };
+    pub(crate) async fn managed(name: &str, client: Arc<Client>) -> Option<Self> {
+        let (slot, expected_id) =
+            NetworkRegistry::managed_slot(Self::key(name.to_owned(), &client))?;
         let current = slot.slot.lock().await;
-        let Some(network) = current.upgrade() else {
-            return Ok(None);
-        };
+        let cached = current.as_ref()?;
+        if expected_id.as_ref().is_some_and(|id| id != &cached.id) {
+            return None;
+        }
+        let network = cached.network.upgrade()?;
         drop(current);
-        Ok(Some(Self {
+        Some(Self {
             state: StdMutex::new(Some(network)),
             slot,
-        }))
+        })
+    }
+
+    #[cfg(feature = "reusable-containers")]
+    pub(crate) fn same_network(&self, other: &Self) -> bool {
+        let left = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let right = other
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (&*left, &*right) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
     }
 
     pub(crate) fn released(&self) -> bool {
@@ -490,20 +560,22 @@ impl NetworkLease {
         Ok(true)
     }
 
-    async fn release_locked(&self, current: &mut Weak<Network>) -> Result<(), ClientError> {
+    async fn release_locked(&self, current: &mut Option<CachedNetwork>) -> Result<(), ClientError> {
         let network = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        let is_current = network
-            .as_ref()
-            .is_some_and(|network| Weak::ptr_eq(current, &Arc::downgrade(network)));
+        let is_current = network.as_ref().is_some_and(|network| {
+            current
+                .as_ref()
+                .is_some_and(|cached| Weak::ptr_eq(&cached.network, &Arc::downgrade(network)))
+        });
         let Some(network) = network.and_then(Arc::into_inner) else {
             return Ok(());
         };
         if is_current {
-            *current = Weak::new();
+            self.slot.update(current, None);
         }
         if network.client.config.command() == env::Command::Keep {
             return Ok(());

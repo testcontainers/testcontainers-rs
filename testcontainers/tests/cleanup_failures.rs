@@ -475,3 +475,160 @@ async fn cancelled_create_child() {
     assert!(startup.await.unwrap_err().is_cancelled());
     println!("CANCELLED");
 }
+
+#[tokio::test]
+async fn drop_does_not_wait_for_a_network_inspection_on_its_own_runtime() {
+    use std::process::Stdio;
+
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        sync::{Notify, Semaphore},
+    };
+    for rollback in [false, true] {
+        let inspecting = Arc::new(Notify::new());
+        let release = Arc::new(Semaphore::new(0));
+        let created = Arc::new(AtomicUsize::new(0));
+        let deleted_networks = Arc::new(AtomicUsize::new(0));
+        let server = DockerApiServer::new({
+        let inspecting = inspecting.clone();
+        let release = release.clone();
+        let created = created.clone();
+        let deleted_networks = deleted_networks.clone();
+        move |request| {
+            let inspecting = inspecting.clone();
+            let release = release.clone();
+            let created = created.clone();
+            let deleted_networks = deleted_networks.clone();
+            async move {
+                if request.method == "GET" && request.path.contains("/networks/fixture-network-id") {
+                    inspecting.notify_one();
+                    release.acquire().await.unwrap().forget();
+                    return Response::new(200, r#"{"Id":"fixture-network-id","Name":"fixture-network"}"#);
+                }
+                if request.path.contains("/containers/create") {
+                    let id = created.fetch_add(1, Ordering::SeqCst);
+                    return Response::new(201, serde_json::json!({"Id":format!("fixture-container-{id}"),"Warnings":[]}).to_string());
+                }
+                if request.path.contains("/containers/fixture-container-") && request.path.ends_with("/json") {
+                    return Response::new(200, r#"{"State":{"Running":true,"Status":"running"},"HostConfig":{"NetworkMode":"fixture-network"},"NetworkSettings":{"Ports":{},"Networks":{"fixture-network":{"IPAddress":"172.18.0.2"}}},"Config":{"Image":"unused:tag"}}"#);
+                }
+                if request.method == "GET" && request.path.contains("/containers/") {
+                    return Response::new(404, r#"{"message":"not created yet"}"#);
+                }
+                if request.method == "DELETE" {
+                    if request.path.contains("/networks/") {
+                        deleted_networks.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return Response::new(204, "");
+                }
+                startup_response(&request).unwrap_or_else(|| panic!("unexpected {} {}", request.method, request.path))
+            }
+        }
+    }).await;
+        let mut child = fixture_command(&server.endpoint, "drop_during_network_inspection_child")
+            .env("ROLLBACK", rollback.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), inspecting.notified())
+            .await
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"drop\n")
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let dropped = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line == "DROPPED" {
+                    return;
+                }
+            }
+            panic!("child exited before Drop completed");
+        })
+        .await;
+        // Release the fixture even on failure; the child timeout remains bounded.
+        release.add_permits(1);
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        dropped.expect("Drop must return while another task holds the network gate");
+        assert!(status.success());
+        assert_eq!(deleted_networks.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+#[ignore = "re-executed while a network inspection holds the acquisition gate"]
+async fn drop_during_network_inspection_child() {
+    use testcontainers::{
+        core::{ContainerState, ExecCommand, ImageSelection, WaitFor},
+        Image,
+    };
+    use tokio::sync::Notify;
+    #[derive(Debug)]
+    struct PausedImage(Arc<Notify>);
+    impl Image for PausedImage {
+        fn name(&self) -> &str {
+            "unused"
+        }
+        fn image_selection(&self) -> ImageSelection {
+            ImageSelection::from_tag("tag")
+        }
+        fn ready_conditions(&self) -> Vec<WaitFor> {
+            vec![]
+        }
+        async fn exec_after_start_async(
+            &self,
+            _: ContainerState,
+        ) -> testcontainers::core::error::Result<Vec<ExecCommand>> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    let mut first = None;
+    let mut startup = None;
+    if std::env::var("ROLLBACK").unwrap() == "true" {
+        let entered = Arc::new(Notify::new());
+        let request = PausedImage(entered.clone()).with_network("fixture-network");
+        #[cfg(feature = "reusable-containers")]
+        let request = request.with_reuse(testcontainers::ReuseDirective::Always);
+        startup = Some(tokio::spawn(request.start()));
+        entered.notified().await;
+    } else {
+        first = Some(
+            GenericImage::new("unused", "tag")
+                .with_network("fixture-network")
+                .start()
+                .await
+                .unwrap(),
+        );
+    }
+    let second = tokio::spawn(async {
+        GenericImage::new("unused", "tag")
+            .with_network("fixture-network")
+            .start()
+            .await
+            .unwrap()
+    });
+    let input = tokio::task::spawn_blocking(|| {
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).unwrap();
+        input
+    })
+    .await
+    .unwrap();
+    assert_eq!(input.trim(), "drop");
+    if let Some(startup) = startup {
+        startup.abort();
+        assert!(startup.await.unwrap_err().is_cancelled());
+    }
+    drop(first);
+    println!("DROPPED");
+    second.await.unwrap().rm().await.unwrap();
+}

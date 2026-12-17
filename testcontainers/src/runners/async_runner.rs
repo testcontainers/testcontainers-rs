@@ -23,6 +23,7 @@ use crate::{
         async_drop,
         cleanup::{CleanupPolicy, ContainerResource},
         client::{Client, ClientError},
+        containers::async_container::ContainerCleanup,
         error::Result,
         mounts::{AccessMode, Mount, MountType},
         network::NetworkLease,
@@ -121,21 +122,19 @@ impl Drop for CreatedContainerGuard {
         #[cfg(feature = "reusable-containers")]
         let reuse = self.reuse.clone();
 
+        let runtime = tokio::runtime::Handle::current();
         async_drop::async_drop(async move {
             log::trace!("Container {id} did not finish startup, cleaning up");
-            let result = resource.remove().await;
+            let result = ContainerCleanup::for_resource(resource.clone())
+                .remove_on_drop(runtime)
+                .await;
             #[cfg(feature = "reusable-containers")]
             if !resource.container_present() {
-                crate::core::reuse::ReusableResources::forget(&resource);
                 if let Some(reuse) = reuse {
                     if let Err(error) = reuse.clear_initialization(&id) {
                         log::error!("Failed to clear initialization state for {id}: {error}");
                     }
                 }
-            }
-            #[cfg(feature = "watchdog")]
-            if resource.ownership_released() {
-                crate::watchdog::unregister(resource.key());
             }
             if let Err(error) = result {
                 log::error!("Failed to remove container with unfinished startup: {error}");

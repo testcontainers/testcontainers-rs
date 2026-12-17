@@ -22,7 +22,10 @@ flowchart TD
 `ContainerResource` owns one Docker ID, its client, cleanup policy and network
 leases. It knows how to remove that container and release ownership. It does not
 register itself globally, find reusable containers, drain logs, or manage runtimes.
-Its constructor has no registry side effects.
+Its constructor has no registry side effects. Existing-container adoption registers
+that resource before gathering leases, and publishes each lease immediately.
+Cancellation preserves this borrowed container's ownership; a later acquisition
+fills missing leases without duplicating existing ownership.
 
 `ContainerAsync` holds the image and log-consumer task. Its cleanup orchestration
 drains logs, runs resource cleanup and updates the optional indexes. The startup
@@ -31,8 +34,10 @@ have passive destructors; only the orchestration guards invoke cleanup.
 
 `ReusableResources` retains resources by endpoint/ID and indexes their requested
 names. The existing reuse name lock covers lookup, reconciliation and startup.
-When Docker no longer has an old ID, its leases are released before replacement.
-A missing name alone is insufficient: an externally renamed container still owns
+The canonical name is inspected first. Historical reconciliation runs on a name
+miss, or during explicit asynchronous removal while the current owner still holds
+its leases. A slow old ID cannot block an available matched container.
+When Docker no longer has an old ID, its leases are released. A missing name alone is insufficient: an externally renamed container still owns
 its networks. This check is scoped to the requested name, not a global scan.
 
 The watchdog registry contains only optional signal-time policy and startup
@@ -60,14 +65,17 @@ that error: it inspects Docker and can use a surviving network as external.
 External networks, volumes and bind mounts are never adopted for deletion.
 
 Cancelling an `rm()` waiter does not cancel its owned cleanup task. That task's
-runtime must remain running. Drop uses the existing async-drop bridge; this change
-introduces no runtime or background cleanup worker.
+runtime must remain running. Drop uses the existing async-drop bridge. A busy
+network name gate is handed off to a task on the caller's runtime rather than
+waiting for work on its blocked thread. That runtime must resume for deferred
+network cleanup to finish. No new runtime or background cleanup worker is introduced.
 
 ## Synchronization
 
 | Lock | Scope | Purpose |
 | --- | --- | --- |
-| Resource operation mutex | One container; normal acquisition/removal | Readiness and restart cannot race ordinary removal |
+| Resource operation mutex | One container; normal acquisition/removal | Readiness and restart cannot race STOP, log draining or DELETE |
+| Resource state mutex | One container; short metadata changes, no I/O | Publish adopted leases versus confirmed container absence |
 | Network lease state mutex | One lease; no I/O | Release that owner's strong reference once |
 | Network name gate | One endpoint/name; covers discovery/create/delete | Prevent acquisition from racing last-owner deletion |
 | Network cache mutex | Short lookup/retirement; no I/O | Share a stable name gate; retire idle slots without scans |
@@ -90,7 +98,8 @@ The final idle decision closes further watchdog handoffs under the registry lock
 
 The watcher polls independent cleanup attempts and new registrations concurrently.
 A stalled request cannot prevent another resource or network receiving an attempt.
-It issues container DELETE independently of normal-operation locks. For networks,
+It rechecks policy before STOP and DELETE, and issues DELETE independently of
+normal-operation locks. For networks,
 it tries the name gate without waiting; a busy gate is skipped and logged rather
 than bypassing ownership synchronization on a suspended caller runtime.
 

@@ -245,6 +245,9 @@ struct CleanupAttempt {
 impl CleanupAttempt {
     async fn stop(&self) {
         let resource = &self.resource;
+        if !registry::eligible(resource.key()) {
+            return;
+        }
         let id = resource.id();
         if resource.container_present() {
             let stop = resource.client().stop(id, Some(STOP_TIMEOUT_SECS));
@@ -262,7 +265,12 @@ impl CleanupAttempt {
 
     async fn remove(&self) {
         let resource = &self.resource;
-        match resource.remove_for_watchdog().await {
+        // A queued attempt may outlive the explicit rm that made a persistent
+        // resource eligible, especially while awaiting a graceful stop.
+        if !registry::eligible(resource.key()) {
+            return;
+        }
+        match resource.try_remove().await {
             Ok(true) => {}
             Ok(false) => log::warn!(
                 "Network cleanup for container {} is busy; its best-effort removal may remain incomplete",

@@ -7,7 +7,7 @@ use std::{
 use super::normalize_name;
 use crate::core::{
     cleanup::{ContainerKey, ContainerResource},
-    client::{Client, ClientError},
+    client::Client,
 };
 
 #[derive(Default)]
@@ -76,7 +76,23 @@ impl ReusableResources {
 
     /// Called while the request's existing name lock is held. Missing names do
     /// not prove old IDs absent: Docker users may have renamed those containers.
-    pub(crate) async fn reconcile(client: &Client, name: &str) -> Result<(), ClientError> {
+    pub(crate) async fn reconcile(client: &Client, name: &str) {
+        Self::reconcile_except(client, name, None).await
+    }
+
+    /// Explicit removal can reclaim historical siblings without putting their
+    /// uncertain inspection or network cleanup on successful acquisition's path.
+    pub(crate) async fn reconcile_siblings(resource: &ContainerResource) {
+        let name = Self::registry()
+            .resources
+            .get(resource.key())
+            .map(|(name, _)| name.clone());
+        if let Some(name) = name {
+            Self::reconcile_except(resource.client(), &name, Some(resource.id())).await;
+        }
+    }
+
+    async fn reconcile_except(client: &Client, name: &str, excluded: Option<&str>) {
         let resources: Vec<_> = {
             let registry = Self::registry();
             let name_key = (
@@ -88,6 +104,7 @@ impl ReusableResources {
                 .get(&name_key)
                 .into_iter()
                 .flatten()
+                .filter(|id| Some(id.as_str()) != excluded)
                 .filter_map(|id| {
                     registry.resources.get(&ContainerKey {
                         docker_host: name_key.0.clone(),
@@ -128,7 +145,6 @@ impl ReusableResources {
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -155,9 +171,7 @@ mod tests {
                 Vec::new(),
             );
             ReusableResources::retain("original-name", resource.clone());
-            ReusableResources::reconcile(&docker.client, "original-name")
-                .await
-                .unwrap();
+            ReusableResources::reconcile(&docker.client, "original-name").await;
             assert!(Arc::ptr_eq(
                 &ReusableResources::get(&docker.client, resource.id()).unwrap(),
                 &resource
@@ -165,5 +179,34 @@ mod tests {
             assert!(resource.container_present());
             ReusableResources::forget(&resource);
         }
+    }
+
+    #[tokio::test]
+    async fn sibling_reconciliation_releases_only_absent_historical_ids() {
+        let docker = TestDocker::new(|request| async move {
+            assert!(request.path.contains("/containers/old-id/json"));
+            Response::new(404, r#"{"message":"No such container"}"#)
+        })
+        .await;
+        let old = ContainerResource::new(
+            "old-id".into(),
+            docker.client.clone(),
+            CleanupPolicy::Persistent,
+            Vec::new(),
+        );
+        let current = ContainerResource::new(
+            "current-id".into(),
+            docker.client.clone(),
+            CleanupPolicy::Persistent,
+            Vec::new(),
+        );
+        ReusableResources::retain("same-name", old.clone());
+        ReusableResources::retain("same-name", current.clone());
+        ReusableResources::reconcile_siblings(&current).await;
+        assert!(!old.container_present());
+        assert!(ReusableResources::get(&docker.client, old.id()).is_none());
+        assert!(current.container_present());
+        assert!(ReusableResources::get(&docker.client, current.id()).is_some());
+        ReusableResources::forget(&current);
     }
 }

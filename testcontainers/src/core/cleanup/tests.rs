@@ -314,3 +314,53 @@ async fn the_connected_endpoint_does_not_follow_later_config_resolution() {
         "127.0.0.1"
     );
 }
+
+#[cfg(feature = "reusable-containers")]
+#[tokio::test]
+async fn log_draining_stop_waits_for_an_active_reuse_acquisition() {
+    use tokio::sync::Notify;
+
+    use crate::{core::logs::LogFrame, ContainerAsync, ImageExt};
+    let stopping = Arc::new(Notify::new());
+    let docker = TestDocker::new({
+        let stopping = stopping.clone();
+        move |request| {
+            let stopping = stopping.clone();
+            async move {
+                if request.path.contains("/stop?") {
+                    stopping.notify_one();
+                }
+                Response::new(if request.method == "GET" { 200 } else { 204 }, "")
+            }
+        }
+    })
+    .await;
+    let resource = ContainerResource::new(
+        "ordered-stop".into(),
+        docker.client.clone(),
+        CleanupPolicy::Persistent,
+        vec![],
+    );
+    let container = ContainerAsync::construct(
+        resource.clone(),
+        GenericImage::new("unused", "tag").with_log_consumer(|_: &LogFrame| {}),
+        #[cfg(feature = "host-port-exposure")]
+        None,
+    );
+    let acquisition = resource.acquire().await.unwrap();
+    let removal = tokio::spawn(container.rm());
+    let stopped_early =
+        tokio::time::timeout(std::time::Duration::from_millis(100), stopping.notified())
+            .await
+            .is_ok();
+    drop(acquisition);
+    tokio::time::timeout(std::time::Duration::from_secs(5), removal)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        !stopped_early,
+        "STOP must be ordered with acquisition, including log draining"
+    );
+}

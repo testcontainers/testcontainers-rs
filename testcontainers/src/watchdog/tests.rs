@@ -60,6 +60,7 @@ async fn removal_goes_ahead_when_the_stop_request_stalls() {
         CleanupPolicy::OnDrop,
         Vec::new(),
     );
+    super::register(resource.clone(), true);
     let cleanup = tokio::spawn(async move {
         stop_and_remove(&[resource]).await;
     });
@@ -134,6 +135,8 @@ async fn slow_network_cleanup_keeps_interrupt_escalation_pollable() {
         CleanupPolicy::OnDrop,
         Vec::new(),
     );
+    super::register(fast.clone(), true);
+    super::register(slow.clone(), true);
     // Match the actual watchdog executor, rather than relying on a test worker
     // being able to poll other tasks while this future is synchronously blocked.
     let worker = std::thread::spawn({
@@ -377,8 +380,7 @@ async fn watchdog_releases_ownership_without_waiting_for_a_paused_user_runtime()
                 .any(|entry| entry.key() == resource.key()),
             "accepted explicit removal remains eligible for watchdog"
         );
-        let recovered =
-            tokio::time::timeout(Duration::from_secs(2), resource.remove_for_watchdog()).await;
+        let recovered = tokio::time::timeout(Duration::from_secs(2), resource.try_remove()).await;
         release.add_permits(8);
         resume.send(()).unwrap();
         tokio::task::spawn_blocking(move || worker.join().unwrap())
@@ -521,7 +523,7 @@ async fn independent_network_cleanup_is_polled_concurrently() {
         CleanupPolicy::OnDrop,
         leases,
     );
-    let cleanup = tokio::spawn(async move { resource.remove_for_watchdog().await });
+    let cleanup = tokio::spawn(async move { resource.try_remove().await });
     let attempted = tokio::time::timeout(Duration::from_secs(2), second_deleted.notified()).await;
     release.add_permits(1);
     assert!(cleanup.await.unwrap().unwrap());
@@ -582,8 +584,29 @@ async fn explicit_removal_is_visible_before_its_spawned_task_runs() {
 #[tokio::test]
 async fn completed_failed_removal_does_not_change_persistent_policy() {
     use crate::{ContainerAsync, GenericImage};
-    let docker =
-        TestDocker::new(|_| async { Response::new(500, r#"{"message":"removal failed"}"#) }).await;
+    let stopping = Arc::new(Notify::new());
+    let release_stop = Arc::new(Semaphore::new(0));
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let docker = TestDocker::new({
+        let stopping = stopping.clone();
+        let release_stop = release_stop.clone();
+        let deletes = deletes.clone();
+        move |request| {
+            let stopping = stopping.clone();
+            let release_stop = release_stop.clone();
+            let deletes = deletes.clone();
+            async move {
+                if request.path.contains("/stop?") {
+                    stopping.notify_one();
+                    release_stop.acquire().await.unwrap().forget();
+                    return Response::new(204, "");
+                }
+                deletes.fetch_add(1, Ordering::SeqCst);
+                Response::new(500, r#"{"message":"removal failed"}"#)
+            }
+        }
+    })
+    .await;
     let resource = ContainerResource::new(
         "failed-rm".into(),
         docker.client.clone(),
@@ -604,8 +627,14 @@ async fn completed_failed_removal_does_not_change_persistent_policy() {
         eligible(),
         "completing one operation cannot clear another's handoff"
     );
-    drop(second);
-    assert!(!eligible());
+    // Keep the second operation alive while watchdog queues a graceful stop.
+    let queued = tokio::spawn({
+        let resource = resource.clone();
+        async move { stop_and_remove(&[resource]).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), stopping.notified())
+        .await
+        .unwrap();
     let container = ContainerAsync::construct(
         resource.clone(),
         GenericImage::new("unused", "unused").into(),
@@ -613,6 +642,17 @@ async fn completed_failed_removal_does_not_change_persistent_policy() {
         None,
     );
     assert!(container.rm().await.is_err());
+    drop(second);
+    release_stop.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(2), queued)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        deletes.load(Ordering::SeqCst),
+        1,
+        "queued watchdog removal must recheck policy after stop"
+    );
     let acquisition = resource.acquire().await.unwrap();
     let preserved = !eligible();
     drop(acquisition);

@@ -120,7 +120,9 @@ that ordering; an already initialized `Always` container is preserved.
 
 Cancelling an explicit `rm()` future stops waiting for its result. Its cleanup
 continues on the current runtime, which must remain running until cleanup finishes.
-Managed network deletion is best effort: errors are returned by `rm()` and
+If synchronous Drop encounters a network operation on its caller's runtime,
+it defers that lease release until the runtime can run again. Explicit `rm().await`
+waits asynchronously for the network gate. Managed network deletion is best effort: errors are returned by `rm()` and
 logged during automatic cleanup. A failed attempt is not retried implicitly by a
 later start; a surviving network can be used as an externally owned network.
 The watchdog feature is optional; ordinary `Drop`, `rm()`, and shared-network

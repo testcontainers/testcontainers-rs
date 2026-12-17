@@ -188,6 +188,13 @@ pub(crate) fn request_removal(resource: &ContainerResource) -> Option<RemovalReq
     Some(RemovalRequest(resource.key().clone()))
 }
 
+pub(super) fn eligible(key: &ContainerKey) -> bool {
+    Registry::lock()
+        .entries
+        .get(key)
+        .is_some_and(Entry::eligible)
+}
+
 pub(super) fn finish_if_idle() -> bool {
     Registry::lock().finish_if_idle()
 }

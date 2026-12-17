@@ -6,7 +6,7 @@ use bollard::{
 };
 use tokio::sync::OwnedMutexGuard;
 
-use super::{startup::StartupDeadline, DEFAULT_STARTUP_TIMEOUT};
+use super::{startup::StartupDeadline, NetworkPreparation, DEFAULT_STARTUP_TIMEOUT};
 #[cfg(feature = "host-port-exposure")]
 use crate::core::containers::host::HostPortExposure;
 use crate::{
@@ -16,6 +16,7 @@ use crate::{
         containers::async_container::raw::RawContainer,
         copy::CopySnapshot,
         error::{ContainerMissingInfo, Result, TestcontainersError},
+        network::{NetworkAttachments, NetworkLease},
         reuse::{session_id, ReusableResources, ReuseCoordinator, ReuseIdentity},
         ContainerState, ReuseError,
     },
@@ -97,14 +98,14 @@ impl ReuseRequest {
     }
 
     pub(super) async fn find(&self, client: &Client) -> Result<Option<ExistingContainer<'_>>> {
-        self.deadline
-            .run(ReusableResources::reconcile(client, &self.name))
-            .await??;
         let inspected = self
             .deadline
             .run(client.inspect_optional(&self.name))
             .await??;
         let Some(existing) = inspected else {
+            self.deadline
+                .run(ReusableResources::reconcile(client, &self.name))
+                .await?;
             return Ok(None);
         };
         self.identity
@@ -163,6 +164,7 @@ pub(super) struct ExistingContainer<'a> {
     primary_network: Option<&'a str>,
 }
 
+#[derive(Clone, Copy)]
 enum ExistingState {
     Running,
     Stopped,
@@ -189,14 +191,35 @@ impl ExistingState {
 }
 
 impl ExistingContainer<'_> {
+    async fn retain_managed_networks(
+        &self,
+        resource: &ContainerResource,
+        networks: &NetworkAttachments,
+    ) -> Result<()> {
+        for name in networks.managed_names(self.primary_network) {
+            if let Some(lease) = NetworkLease::managed(name, resource.client().clone()).await {
+                if let Err(lease) = resource.retain_network(lease) {
+                    // Shutdown already removed the borrowed container. Only this
+                    // rejected lease needs rollback; accepted leases stay owned.
+                    let _rejected = NetworkPreparation {
+                        networks: vec![Arc::new(lease)],
+                    };
+                    return Err(TestcontainersError::other(ResourceRemoved));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn acquire<I: Image>(
-        self,
+        mut self,
         client: Arc<Client>,
         request: ContainerRequest<I>,
         #[cfg(feature = "host-port-exposure")] host_port_exposure: Option<HostPortExposure>,
     ) -> Result<ContainerAsync<I>> {
         // A borrower does not own rollback: failure must preserve existing resources.
-        self.deadline
+        let deadline = self.deadline;
+        deadline
             .run(async {
                 request
                     .networks
@@ -204,7 +227,7 @@ impl ExistingContainer<'_> {
                     .await?;
                 let policy = CleanupPolicy::for_request(client.config.command(), &request);
                 let mut state = self.state;
-                let mut readiness_since = self.readiness_since;
+                let mut readiness_since = self.readiness_since.take();
                 let resource = if let Some(resource) = ReusableResources::get(&client, &self.id) {
                     resource
                 } else {
@@ -214,18 +237,16 @@ impl ExistingContainer<'_> {
                         .ok_or_else(|| TestcontainersError::other(ResourceRemoved))?;
                     state = ExistingState::from_inspect(&self.id, &inspected)?;
                     readiness_since = inspected.state.and_then(|state| state.finished_at);
-                    let networks = request
-                        .networks
-                        .managed(&client, self.primary_network)
-                        .await?;
                     let resource =
-                        ContainerResource::new(self.id.clone(), client.clone(), policy, networks);
+                        ContainerResource::new(self.id.clone(), client.clone(), policy, Vec::new());
                     ReusableResources::retain(self.name, resource.clone());
                     #[cfg(feature = "watchdog")]
                     crate::watchdog::register(resource.clone(), true);
                     resource
                 };
                 let _acquisition = resource.acquire().await?;
+                self.retain_managed_networks(&resource, &request.networks)
+                    .await?;
                 match state {
                     ExistingState::Stopped => {
                         self.coordinator.begin_initialization(&self.id)?;
@@ -332,5 +353,150 @@ mod tests {
         ReusableResources::forget(&resource);
         #[cfg(feature = "watchdog")]
         crate::watchdog::unregister(resource.key());
+    }
+
+    #[tokio::test]
+    async fn a_current_name_match_does_not_inspect_historical_ids() {
+        let identity = ReuseIdentity::new(&ContainerCreateBody::default(), None, &[], &[]).unwrap();
+        let mut labels = std::collections::HashMap::new();
+        identity.apply_labels(&mut labels, None);
+        labels.insert(
+            "org.testcontainers.managed-by".into(),
+            "testcontainers".into(),
+        );
+        let unexpected = Arc::new(AtomicBool::new(false));
+        let docker = TestDocker::new({
+            let unexpected = unexpected.clone();
+            move |request| {
+                let labels = labels.clone();
+                let unexpected = unexpected.clone();
+                async move {
+                    if !request.path.contains("/containers/current-name/json") {
+                        unexpected.store(true, Ordering::SeqCst);
+                        return Response::new(500, r#"{"message":"historical ID unavailable"}"#);
+                    }
+                    Response::new(
+                        200,
+                        serde_json::json!({
+                            "Id":"current-id", "Name":"/current-name",
+                            "State":{"Status":"running"}, "Config":{"Labels":labels}
+                        })
+                        .to_string(),
+                    )
+                }
+            }
+        })
+        .await;
+        let old = ContainerResource::new(
+            "old-id".into(),
+            docker.client.clone(),
+            CleanupPolicy::Persistent,
+            Vec::new(),
+        );
+        ReusableResources::retain("current-name", old.clone());
+        let coordinator = ReuseCoordinator::new(docker.client.endpoint());
+        let request = ReuseRequest {
+            name: "current-name".into(),
+            identity,
+            session: None,
+            copies: Vec::new(),
+            _lock: coordinator.lock("current-name").await.unwrap(),
+            coordinator,
+            deadline: StartupDeadline::new(DEFAULT_STARTUP_TIMEOUT),
+            primary_network: None,
+        };
+        let found = request.find(&docker.client).await.unwrap().unwrap();
+        assert_eq!(found.id, "current-id");
+        assert!(!unexpected.load(Ordering::SeqCst));
+        ReusableResources::forget(&old);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_adoption_retains_the_borrowed_containers_networks() {
+        use tokio::sync::Notify;
+
+        use crate::core::network::NetworkLease;
+        let metrics_deleting = Arc::new(Notify::new());
+        let release_metrics = Arc::new(Notify::new());
+        let backend_deletes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let docker = TestDocker::new({
+            let deleting = metrics_deleting.clone();
+            let release = release_metrics.clone();
+            let deletes = backend_deletes.clone();
+            move |request| {
+                let deleting = deleting.clone();
+                let release = release.clone();
+                let deletes = deletes.clone();
+                async move {
+                    if request.method == "GET" {
+                        return Response::new(200, "[]");
+                    }
+                    if request.path.ends_with("/networks/create") {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&request.body).unwrap();
+                        return Response::new(
+                            201,
+                            serde_json::json!({"Id":body["Name"],"Warning":""}).to_string(),
+                        );
+                    }
+                    if request.path.ends_with("/networks/metrics") {
+                        deleting.notify_one();
+                        release.notified().await;
+                    } else if request.path.ends_with("/networks/backend") {
+                        deletes.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Response::new(204, "")
+                }
+            }
+        })
+        .await;
+        let backend = NetworkLease::acquire("backend", docker.client.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let metrics = NetworkLease::acquire("metrics", docker.client.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let removing = tokio::spawn(async move { metrics.release().await });
+        metrics_deleting.notified().await;
+        let request = GenericImage::new("unused", "tag").with_networks(["backend", "metrics"]);
+        let resource = ContainerResource::new(
+            "borrowed".to_owned(),
+            docker.client.clone(),
+            CleanupPolicy::Persistent,
+            vec![],
+        );
+        ReusableResources::retain("borrowed", resource.clone());
+        let coordinator = ReuseCoordinator::new(docker.client.endpoint());
+        let candidate = ExistingContainer {
+            id: "borrowed".to_owned(),
+            name: "borrowed",
+            state: ExistingState::Running,
+            coordinator: &coordinator,
+            deadline: StartupDeadline::new(DEFAULT_STARTUP_TIMEOUT),
+            readiness_since: None,
+            primary_network: Some("backend"),
+        };
+        let mut adoption =
+            Box::pin(candidate.retain_managed_networks(&resource, &request.networks));
+        tokio::select! {
+            biased;
+            _ = &mut adoption => panic!("adoption must wait for the metrics gate"),
+            () = std::future::ready(()) => {},
+        }
+        backend.release().await.unwrap();
+        assert_eq!(backend_deletes.load(Ordering::SeqCst), 0);
+        drop(adoption);
+        assert_eq!(
+            backend_deletes.load(Ordering::SeqCst),
+            0,
+            "cancelling adoption must preserve the borrowed container's network"
+        );
+        resource.remove().await.unwrap();
+        ReusableResources::forget(&resource);
+        assert_eq!(backend_deletes.load(Ordering::SeqCst), 1);
+        release_metrics.notify_one();
+        removing.await.unwrap().unwrap();
     }
 }

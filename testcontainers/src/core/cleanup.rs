@@ -1,7 +1,4 @@
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::{Arc, Mutex};
 
 use bollard::errors::Error as BollardError;
 
@@ -94,9 +91,26 @@ pub(crate) struct ContainerResource {
     key: ContainerKey,
     client: Arc<Client>,
     policy: CleanupPolicy,
-    present: AtomicBool,
-    networks: Vec<Arc<NetworkLease>>,
+    state: Mutex<ResourceState>,
     operation: Arc<tokio::sync::Mutex<()>>,
+}
+
+struct ResourceState {
+    present: bool,
+    networks: Vec<Arc<NetworkLease>>,
+}
+
+/// Serializes ordinary removal, including stopping and draining log consumers.
+pub(crate) struct ContainerRemoval<'a> {
+    resource: &'a ContainerResource,
+    _operation: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl ContainerRemoval<'_> {
+    pub(crate) async fn remove(self) -> std::result::Result<(), ClientError> {
+        self.resource.delete_container().await?;
+        self.resource.confirm_removed().await
+    }
 }
 
 impl ContainerResource {
@@ -113,8 +127,10 @@ impl ContainerResource {
             },
             client,
             policy,
-            present: AtomicBool::new(true),
-            networks,
+            state: Mutex::new(ResourceState {
+                present: true,
+                networks,
+            }),
             operation: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
@@ -142,28 +158,71 @@ impl ContainerResource {
         &self.key
     }
     pub(crate) fn container_present(&self) -> bool {
-        self.present.load(Ordering::Acquire)
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .present
     }
-    #[cfg(any(test, feature = "watchdog"))]
     pub(crate) fn ownership_released(&self) -> bool {
-        !self.container_present() && self.networks.iter().all(|network| network.released())
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !state.present && state.networks.iter().all(|network| network.released())
     }
 
-    /// The caller owns the execution lifetime. Public rm() runs this in its
-    /// cleanup task; startup/Drop orchestration uses the existing async bridge.
+    #[cfg(test)]
     pub(crate) async fn remove(&self) -> std::result::Result<(), ClientError> {
-        let _operation = self.operation.lock().await;
-        self.delete_container().await?;
-        self.confirm_removed().await
+        self.removal().await.remove().await
+    }
+
+    pub(crate) async fn removal(&self) -> ContainerRemoval<'_> {
+        ContainerRemoval {
+            resource: self,
+            _operation: self.operation.lock().await,
+        }
+    }
+
+    /// Existing-container adoption publishes each acquired lease immediately.
+    /// A concurrent confirmed removal rejects ownership of any later lease.
+    #[cfg(feature = "reusable-containers")]
+    pub(crate) fn retain_network(
+        &self,
+        network: NetworkLease,
+    ) -> std::result::Result<(), NetworkLease> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.present {
+            return Err(network);
+        }
+        if !state
+            .networks
+            .iter()
+            .any(|existing| existing.same_network(&network))
+        {
+            state.networks.push(Arc::new(network));
+        }
+        Ok(())
+    }
+
+    fn removed_networks(&self) -> Vec<Arc<NetworkLease>> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.present = false;
+        state.networks.clone()
     }
 
     /// Call only after Docker confirms this ID is absent (DELETE or inspect).
     /// A failed network DELETE ends that best-effort attempt: it never becomes
     /// an obligation for the next container that happens to use the same name.
     pub(crate) async fn confirm_removed(&self) -> std::result::Result<(), ClientError> {
-        self.present.store(false, Ordering::Release);
+        let networks = self.removed_networks();
         let results =
-            futures::future::join_all(self.networks.iter().map(|network| network.release())).await;
+            futures::future::join_all(networks.iter().map(|network| network.release())).await;
         results.into_iter().collect()
     }
 
@@ -184,13 +243,11 @@ impl ContainerResource {
     /// Independent container deletion never waits for a caller-runtime operation.
     /// A busy network is left to that operation rather than bypassing ownership
     /// synchronization. Interrupt cleanup is bounded and best effort.
-    #[cfg(feature = "watchdog")]
-    pub(crate) async fn remove_for_watchdog(&self) -> std::result::Result<bool, ClientError> {
+    pub(crate) async fn try_remove(&self) -> std::result::Result<bool, ClientError> {
         self.delete_container().await?;
-        self.present.store(false, Ordering::Release);
+        let networks = self.removed_networks();
         let results =
-            futures::future::join_all(self.networks.iter().map(|network| network.try_release()))
-                .await;
+            futures::future::join_all(networks.iter().map(|network| network.try_release())).await;
         let mut settled = true;
         let mut failure = None;
         for result in results {

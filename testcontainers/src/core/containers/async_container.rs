@@ -239,7 +239,7 @@ where
     }
 }
 
-struct ContainerCleanup {
+pub(crate) struct ContainerCleanup {
     resource: Arc<ContainerResource>,
     logs: Option<LogConsumerTask>,
 }
@@ -247,8 +247,15 @@ struct ContainerCleanup {
 impl ContainerCleanup {
     const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
-    async fn remove(self) -> Result<()> {
-        if let Some(logs) = self.logs {
+    pub(crate) fn for_resource(resource: Arc<ContainerResource>) -> Self {
+        Self {
+            resource,
+            logs: None,
+        }
+    }
+
+    async fn drain_logs(&mut self) {
+        if let Some(logs) = self.logs.take() {
             // Keep the existing forced-removal semantics; first close the log stream
             // while the container and its buffered Docker logs still exist.
             match tokio::time::timeout(
@@ -269,7 +276,35 @@ impl ContainerCleanup {
             }
             logs.drain(self.resource.id()).await;
         }
-        let result = self.resource.remove().await;
+    }
+
+    async fn remove(mut self) -> Result<()> {
+        #[cfg(feature = "reusable-containers")]
+        crate::core::reuse::ReusableResources::reconcile_siblings(&self.resource).await;
+        let resource = self.resource.clone();
+        let removal = resource.removal().await;
+        self.drain_logs().await;
+        let result = removal.remove().await;
+        self.update_tracking();
+        result.map_err(Into::into)
+    }
+
+    /// A synchronous Drop bridge cannot wait for a gate held by its caller.
+    pub(crate) async fn remove_on_drop(mut self, runtime: tokio::runtime::Handle) -> Result<()> {
+        self.drain_logs().await;
+        let result = self.resource.try_remove().await;
+        self.update_tracking();
+        if !self.resource.container_present() && !self.resource.ownership_released() {
+            runtime.spawn(async move {
+                if let Err(error) = self.remove().await {
+                    log::error!("Failed to finish deferred container cleanup: {error}");
+                }
+            });
+        }
+        result.map(|_| ()).map_err(Into::into)
+    }
+
+    fn update_tracking(&self) {
         #[cfg(feature = "reusable-containers")]
         if !self.resource.container_present() {
             crate::core::reuse::ReusableResources::forget(&self.resource);
@@ -278,7 +313,6 @@ impl ContainerCleanup {
         if self.resource.ownership_released() {
             crate::watchdog::unregister(self.resource.key());
         }
-        result.map_err(Into::into)
     }
 }
 
@@ -328,9 +362,10 @@ where
                 cleanup.logs = None;
             }
 
+            let runtime = tokio::runtime::Handle::current();
             let drop_task = async move {
                 log::trace!("Drop was called for container {id}, cleaning up");
-                if let Err(e) = cleanup.remove().await {
+                if let Err(e) = cleanup.remove_on_drop(runtime).await {
                     log::error!("Failed to remove container on drop: {e}");
                     return;
                 }

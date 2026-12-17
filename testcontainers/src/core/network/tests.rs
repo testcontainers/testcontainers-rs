@@ -247,19 +247,39 @@ async fn replacing_an_externally_removed_network_does_not_lose_the_new_generatio
 }
 
 #[tokio::test]
-async fn managed_network_lookup_propagates_daemon_failures() {
+async fn managed_lookup_uses_local_ids_without_network_inspection() {
     let docker = TestDocker::new(|request| async move {
-        assert!(request.path.contains("/networks/"));
-        Response::new(500, r#"{"message":"temporary daemon failure"}"#)
+        if request.path.ends_with("/networks") {
+            return Response::new(200, "[]");
+        }
+        if request.path.ends_with("/networks/create") {
+            return Response::new(201, r#"{"Id":"local-network-id","Warning":""}"#);
+        }
+        if request.method == "DELETE" {
+            return Response::new(204, "");
+        }
+        panic!("local lookup must not issue inspection: {}", request.path);
     })
     .await;
-    assert!(matches!(
-        NetworkLease::managed("network-id", docker.client.clone()).await,
-        Err(ClientError::InspectNetwork(
-            BollardError::DockerResponseServerError {
-                status_code: 500,
-                ..
-            }
-        ))
-    ));
+    assert!(NetworkLease::managed("external", docker.client.clone())
+        .await
+        .is_none());
+    let owner = NetworkLease::acquire("local", docker.client.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let borrower = NetworkLease::managed("local-network-id", docker.client.clone())
+        .await
+        .unwrap();
+    let short = NetworkLease::managed("local-network", docker.client.clone())
+        .await
+        .unwrap();
+    owner.release().await.unwrap();
+    borrower.release().await.unwrap();
+    short.release().await.unwrap();
+    assert!(
+        NetworkLease::managed("local-network-id", docker.client.clone())
+            .await
+            .is_none()
+    );
 }
