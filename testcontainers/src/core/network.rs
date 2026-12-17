@@ -359,16 +359,20 @@ impl NetworkRegistry {
         })
     }
 
-    /// Lookup an ID already resolved by Docker without interpreting it as a name.
-    fn id_slot(endpoint: &str, id: &str) -> Option<SlotHandle> {
+    /// Resolve only Docker's authoritative ID/name, never the caller's prefix.
+    fn resolved_slot(endpoint: &str, id: &str, name: Option<&str>) -> Option<SlotHandle> {
         let registry = NETWORKS
             .get_or_init(StdMutex::default)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let name = registry.ids.get(&(endpoint.to_owned(), id.to_owned()))?;
+        let name = registry
+            .ids
+            .get(&(endpoint.to_owned(), id.to_owned()))
+            .map(String::as_str)
+            .or(name)?;
         let key = NetworkKey {
             docker_host: endpoint.to_owned(),
-            name: name.clone(),
+            name: name.to_owned(),
         };
         let slot = registry.slots.get(&key)?.clone();
         Some(SlotHandle {
@@ -377,43 +381,17 @@ impl NetworkRegistry {
         })
     }
 
-    fn managed_slot(key: NetworkKey) -> Option<SlotHandle> {
+    fn known_selector(key: &NetworkKey) -> bool {
         let registry = NETWORKS
             .get_or_init(StdMutex::default)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(slot) = registry.slots.get(&key) {
-            return Some(SlotHandle {
-                key,
-                slot: Some(slot.clone()),
-            });
-        }
-        let exact = registry
-            .ids
-            .get(&(key.docker_host.clone(), key.name.clone()))
-            .cloned();
-        let name = if let Some(exact) = exact {
-            exact
-        } else {
-            if key.name.is_empty() {
-                return None;
-            }
-            let mut matches = registry
-                .ids
-                .iter()
-                .filter(|((host, id), _)| host == &key.docker_host && id.starts_with(&key.name));
-            let (_, name) = matches.next()?;
-            name.clone()
-        };
-        let key = NetworkKey {
-            docker_host: key.docker_host,
-            name,
-        };
-        let slot = registry.slots.get(&key)?.clone();
-        Some(SlotHandle {
-            key,
-            slot: Some(slot),
-        })
+        registry.slots.contains_key(key)
+            || (!key.name.is_empty()
+                && registry
+                    .ids
+                    .keys()
+                    .any(|(host, id)| host == &key.docker_host && id.starts_with(&key.name)))
     }
 }
 
@@ -548,51 +526,45 @@ impl NetworkLease {
         name: &str,
         client: Arc<Client>,
     ) -> Result<Option<Self>, ClientError> {
-        let Some(slot) = NetworkRegistry::managed_slot(Self::key(name.to_owned(), &client)) else {
+        if !NetworkRegistry::known_selector(&Self::key(name.to_owned(), &client)) {
             return Ok(None);
-        };
-        let current = slot.gate().lock().await;
-        // Docker resolves exact names before ID prefixes. A local prefix alone
-        // must not lend ownership of a different, externally named network.
-        let inspected = match client.inspect_network(name).await {
-            Ok(inspected) => inspected,
-            Err(ClientError::InspectNetwork(BollardError::DockerResponseServerError {
-                status_code: 404,
-                ..
-            })) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        if inspected.id.as_deref() != current.as_ref().map(|cached| cached.id.as_str()) {
-            // Several cached IDs may share a prefix even after Docker removes
-            // one of them. Resolve authoritatively, then borrow that generation.
+        }
+        let mut previous_id = None;
+        loop {
+            // Resolve before waiting: an external exact name may shadow a local
+            // ID prefix, and must not wait for that unrelated network's gate.
+            let inspected = match client.inspect_network(name).await {
+                Ok(inspected) => inspected,
+                Err(ClientError::InspectNetwork(BollardError::DockerResponseServerError {
+                    status_code: 404,
+                    ..
+                })) => return Ok(None),
+                Err(error) => return Err(error),
+            };
             let Some(id) = inspected.id else {
                 return Ok(None);
             };
-            drop(current);
-            let Some(resolved) = NetworkRegistry::id_slot(client.endpoint(), &id) else {
+            if previous_id.as_ref() == Some(&id) {
+                return Ok(None);
+            }
+            let Some(slot) =
+                NetworkRegistry::resolved_slot(client.endpoint(), &id, inspected.name.as_deref())
+            else {
                 return Ok(None);
             };
-            let current = resolved.gate().lock().await;
-            let Some(cached) = current.as_ref().filter(|cached| cached.id == id) else {
-                return Ok(None);
-            };
-            let Some(network) = cached.network.upgrade() else {
-                return Ok(None);
-            };
-            drop(current);
-            return Ok(Some(Self {
-                state: StdMutex::new(Some(network)),
-                slot: resolved,
-            }));
+            let current = slot.gate().lock().await;
+            if let Some(cached) = current.as_ref().filter(|cached| cached.id == id) {
+                let network = cached.network.upgrade();
+                drop(current);
+                return Ok(network.map(|network| Self {
+                    state: StdMutex::new(Some(network)),
+                    slot,
+                }));
+            }
+            // Creation/deletion may have changed this generation while waiting.
+            // Resolve again, but an unchanged external ID ends the lookup.
+            previous_id = Some(id);
         }
-        let Some(network) = current.as_ref().and_then(|cached| cached.network.upgrade()) else {
-            return Ok(None);
-        };
-        drop(current);
-        Ok(Some(Self {
-            state: StdMutex::new(Some(network)),
-            slot,
-        }))
     }
 
     #[cfg(feature = "reusable-containers")]

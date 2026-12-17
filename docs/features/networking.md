@@ -99,6 +99,8 @@ this library, the application shares its ownership; an external replacement stay
 externally owned. Known selectors are resolved through Docker so that a network
 name cannot accidentally borrow ownership through an ID prefix. A sidecar retains
 its own network attachments independently.
+Selectors matching the local cache require network inspection permission,
+including prefixes that Docker ultimately resolves to externally owned networks.
 
 For `host-port-exposure`, the SSH sidecar uses the first configured network; the
 application can have additional attachments. The existing restrictions on host
@@ -113,8 +115,7 @@ attachment replaced by a host-config modifier is not required; an additional
 primary network chosen by that modifier is checked by name or Docker network ID.
 If the selector is neither a reported endpoint name nor its full ID, the library
 asks Docker to resolve it. This requires permission to inspect that network,
-including when it is externally owned. Known managed selectors also require
-network inspection before the library shares their ownership.
+including when it is externally owned.
 Extra networks and aliases are allowed. Missing networks or aliases produce
 `ClientError::NetworkReuse`; the library neither reconnects nor replaces the
 existing container. Remove it or choose a different reuse identity to change

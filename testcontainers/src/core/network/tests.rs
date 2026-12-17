@@ -14,16 +14,19 @@ async fn deletion_and_new_ownership_are_serialized_only_for_the_same_network() {
     let release = Arc::new(Notify::new());
     let creations = Arc::new(AtomicUsize::new(0));
     let deletions = Arc::new(AtomicUsize::new(0));
+    let first_removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let docker = TestDocker::new({
         let deleting = deleting.clone();
         let release = release.clone();
         let creations = creations.clone();
         let deletions = deletions.clone();
+        let first_removed = first_removed.clone();
         move |request| {
             let deleting = deleting.clone();
             let release = release.clone();
             let creations = creations.clone();
             let deletions = deletions.clone();
+            let first_removed = first_removed.clone();
             async move {
                 if request.method == "GET" && request.path.ends_with("/networks") {
                     return Response::new(200, "[]");
@@ -42,15 +45,19 @@ async fn deletion_and_new_ownership_are_serialized_only_for_the_same_network() {
                     );
                 }
                 if request.method == "GET" && request.path.contains("/networks/serial-1") {
-                    return Response::new(404, r#"{"message":"removed"}"#);
+                    return if first_removed.load(Ordering::SeqCst) { Response::new(404, r#"{"message":"removed"}"#) }
+                    else { Response::new(200, r#"{"Id":"serial-1","Name":"serial"}"#) };
                 }
                 if request.method == "GET" && request.path.contains("/networks/serial-") {
-                    return Response::new(200, serde_json::json!({"Id": format!("serial-{}", creations.load(Ordering::SeqCst))}).to_string());
+                    let generation = creations.load(Ordering::SeqCst);
+                    return if generation == 1 && first_removed.load(Ordering::SeqCst) { Response::new(404, r#"{"message":"removed"}"#) }
+                    else { Response::new(200, serde_json::json!({"Id": format!("serial-{generation}"), "Name": "serial"}).to_string()) };
                 }
                 if request.method == "DELETE" && request.path.contains("/networks/serial-") {
                     if deletions.fetch_add(1, Ordering::SeqCst) == 0 {
                         deleting.notify_one();
                         release.notified().await;
+                        first_removed.store(true, Ordering::SeqCst);
                     }
                     return Response::new(204, "");
                 }
@@ -330,12 +337,17 @@ async fn managed_lookup_respects_docker_resolution_of_known_prefixes() {
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        NetworkLease::managed("local-network", docker.client.clone())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let gate = owner.slot.gate().lock().await;
+    let external = tokio::time::timeout(
+        Duration::from_secs(2),
+        NetworkLease::managed("local-network", docker.client.clone()),
+    )
+    .await;
+    drop(gate);
+    assert!(external
+        .expect("external exact name must not wait on the unrelated ID prefix gate")
+        .unwrap()
+        .is_none());
     owner.release().await.unwrap();
     borrower.release().await.unwrap();
     assert!(
@@ -430,45 +442,75 @@ async fn docker_resolves_a_prefix_shared_by_live_and_externally_removed_cached_i
         .await
         .unwrap()
         .unwrap();
-    let candidate =
-        NetworkRegistry::managed_slot(NetworkLease::key("shared-prefix".into(), &docker.client))
-            .unwrap();
-    let target = if candidate.key.name == "removed" {
-        &live
-    } else {
-        &removed
-    };
-    *live_id.lock().unwrap() = target.state.lock().unwrap().as_ref().unwrap().id.clone();
-    // An independently reserved network name can equal the resolved full ID.
-    // Authoritative ID lookup must not switch to that unrelated name slot.
+    *live_id.lock().unwrap() = live.state.lock().unwrap().as_ref().unwrap().id.clone();
     let shadow_name = live_id.lock().unwrap().clone();
     let shadow =
         NetworkRegistry::slot(NetworkLease::key(shadow_name, &docker.client), true).unwrap();
-    let mut gate = candidate.gate().lock().await;
-    let mut borrowing = Box::pin(NetworkLease::managed(
-        "shared-prefix",
-        docker.client.clone(),
-    ));
-    tokio::select! {
-        biased;
-        _ = &mut borrowing => panic!("lookup must wait for the selected candidate's gate"),
-        () = std::future::ready(()) => {},
-    }
-    // Its selected candidate finishes cleanup before lookup obtains the gate;
-    // Docker now resolves the same prefix to the other retained network.
-    candidate.update(&mut gate, None);
+    let candidate =
+        NetworkRegistry::slot(NetworkLease::key("removed".into(), &docker.client), false).unwrap();
+    let gate = candidate.gate().lock().await;
+    let borrowed = tokio::time::timeout(
+        Duration::from_secs(2),
+        NetworkLease::managed("shared-prefix", docker.client.clone()),
+    )
+    .await;
     drop(gate);
-    let borrowed = borrowing
-        .await
+    let borrowed = borrowed
+        .expect("stale unrelated prefix candidate must not block the live network")
         .unwrap()
-        .expect("Docker selects the remaining live ID");
+        .unwrap();
     drop(candidate);
     assert!(Arc::ptr_eq(
-        target.state.lock().unwrap().as_ref().unwrap(),
+        live.state.lock().unwrap().as_ref().unwrap(),
         borrowed.state.lock().unwrap().as_ref().unwrap()
     ));
     removed.release().await.unwrap();
     live.release().await.unwrap();
     borrowed.release().await.unwrap();
     drop(shadow);
+}
+
+#[tokio::test]
+async fn managed_lookup_waits_for_creation_to_publish_its_authoritative_id() {
+    let creating = Arc::new(Notify::new());
+    let publish = Arc::new(Notify::new());
+    let docker = TestDocker::new({
+        let creating = creating.clone();
+        let publish = publish.clone();
+        move |request| {
+            let creating = creating.clone();
+            let publish = publish.clone();
+            async move {
+                if request.path.ends_with("/networks") {
+                    return Response::new(200, "[]");
+                }
+                if request.path.ends_with("/networks/create") {
+                    creating.notify_one();
+                    publish.notified().await;
+                    return Response::new(201, r#"{"Id":"pending-id","Warning":""}"#);
+                }
+                if request.method == "GET" {
+                    return Response::new(200, r#"{"Id":"pending-id","Name":"pending"}"#);
+                }
+                Response::new(204, "")
+            }
+        }
+    })
+    .await;
+    let owner = tokio::spawn({
+        let client = docker.client.clone();
+        async move { NetworkLease::acquire("pending", client).await }
+    });
+    creating.notified().await;
+    let mut borrower = Box::pin(NetworkLease::managed("pending", docker.client.clone()));
+    let early = tokio::time::timeout(Duration::from_millis(100), &mut borrower).await;
+    publish.notify_one();
+    let owner = owner.await.unwrap().unwrap().unwrap();
+    assert!(early.is_err(), "lookup must wait for publication");
+    let borrower = borrower
+        .await
+        .unwrap()
+        .expect("published ownership must be shared");
+    owner.release().await.unwrap();
+    borrower.release().await.unwrap();
 }

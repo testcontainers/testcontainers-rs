@@ -91,7 +91,7 @@ runtime or worker thread is added.
 | Resource operation mutex | One container; normal acquisition/removal | Readiness and restart cannot race STOP, log draining or DELETE |
 | Resource state mutex | One container; short metadata changes, no I/O | Publish adopted leases versus confirmed container absence |
 | Network lease state mutex | One lease; no I/O | Release that owner's strong reference once |
-| Network name gate | One endpoint/name; covers discovery/create/delete | Prevent acquisition from racing last-owner deletion |
+| Network name gate | One endpoint/name; covers ownership acquisition/create/delete | Prevent acquisition from racing last-owner deletion |
 | Network cache mutex | Short lookup/retirement; no I/O | Share a stable name gate; retire idle slots without scans |
 | Reuse storage mutex | Optional short index operations; no I/O | Retain/get/forget reusable ownership |
 | Watchdog registry mutex | Optional short metadata operations; no I/O | Order startup commit, explicit removal intent and shutdown |
@@ -103,6 +103,9 @@ Docker's resolved ID; unknown external selectors are passed through. Inspection
 of managed networks requires the corresponding Docker API permission. Reuse
 verification also resolves modifier selectors that do not match an attached
 endpoint name or full ID through Docker, even for externally owned networks.
+Modifier and reuse ownership lookups resolve the selector before taking a network
+gate. Only Docker's returned ID or exact name selects that gate; a local prefix
+match is a hint, so it cannot serialize an unrelated network's operations.
 
 ## Optional watchdog
 
