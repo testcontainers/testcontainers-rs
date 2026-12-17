@@ -380,19 +380,6 @@ impl NetworkRegistry {
             slot: Some(slot),
         })
     }
-
-    fn known_selector(key: &NetworkKey) -> bool {
-        let registry = NETWORKS
-            .get_or_init(StdMutex::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registry.slots.contains_key(key)
-            || (!key.name.is_empty()
-                && registry
-                    .ids
-                    .keys()
-                    .any(|(host, id)| host == &key.docker_host && id.starts_with(&key.name)))
-    }
 }
 
 impl SlotHandle {
@@ -526,12 +513,16 @@ impl NetworkLease {
         name: &str,
         client: Arc<Client>,
     ) -> Result<Option<Self>, ClientError> {
-        if !NetworkRegistry::known_selector(&Self::key(name.to_owned(), &client)) {
-            return Ok(None);
-        }
+        // An exact known name may still be waiting for Docker CREATE. Wait for
+        // that name's gate before inspecting, including before the ID exists.
+        let named_slot = NetworkRegistry::slot(Self::key(name.to_owned(), &client), false);
+        let mut initial_guard = match named_slot.as_ref() {
+            Some(slot) => Some(slot.gate().lock().await),
+            None => None,
+        };
         let mut previous_id = None;
         loop {
-            // Resolve before waiting: an external exact name may shadow a local
+            // Resolve ID/prefix selectors before waiting: an exact name may shadow a local
             // ID prefix, and must not wait for that unrelated network's gate.
             let inspected = match client.inspect_network(name).await {
                 Ok(inspected) => inspected,
@@ -552,7 +543,19 @@ impl NetworkLease {
             else {
                 return Ok(None);
             };
-            let current = slot.gate().lock().await;
+            let current = match initial_guard.take() {
+                Some(current)
+                    if named_slot
+                        .as_ref()
+                        .is_some_and(|named| Arc::ptr_eq(named.gate(), slot.gate())) =>
+                {
+                    current
+                }
+                current => {
+                    drop(current);
+                    slot.gate().lock().await
+                }
+            };
             if let Some(cached) = current.as_ref().filter(|cached| cached.id == id) {
                 let network = cached.network.upgrade();
                 drop(current);

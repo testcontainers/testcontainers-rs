@@ -319,10 +319,7 @@ async fn managed_lookup_respects_docker_resolution_of_known_prefixes() {
         if request.method == "DELETE" {
             return Response::new(204, "");
         }
-        panic!(
-            "unknown selector must not issue inspection: {}",
-            request.path
-        );
+        Response::new(404, r#"{"message":"no such network"}"#)
     })
     .await;
     assert!(NetworkLease::managed("external", docker.client.clone())
@@ -472,45 +469,57 @@ async fn docker_resolves_a_prefix_shared_by_live_and_externally_removed_cached_i
 
 #[tokio::test]
 async fn managed_lookup_waits_for_creation_to_publish_its_authoritative_id() {
-    let creating = Arc::new(Notify::new());
-    let publish = Arc::new(Notify::new());
-    let docker = TestDocker::new({
-        let creating = creating.clone();
-        let publish = publish.clone();
-        move |request| {
+    for (selector, initially_visible) in
+        [("pending", false), ("pending", true), ("pending-id", true)]
+    {
+        let visible = Arc::new(std::sync::atomic::AtomicBool::new(initially_visible));
+        let creating = Arc::new(Notify::new());
+        let publish = Arc::new(Notify::new());
+        let docker = TestDocker::new({
+            let visible = visible.clone();
             let creating = creating.clone();
             let publish = publish.clone();
-            async move {
-                if request.path.ends_with("/networks") {
-                    return Response::new(200, "[]");
+            move |request| {
+                let visible = visible.clone();
+                let creating = creating.clone();
+                let publish = publish.clone();
+                async move {
+                    if request.path.ends_with("/networks") {
+                        return Response::new(200, "[]");
+                    }
+                    if request.path.ends_with("/networks/create") {
+                        creating.notify_one();
+                        publish.notified().await;
+                        visible.store(true, Ordering::SeqCst);
+                        return Response::new(201, r#"{"Id":"pending-id","Warning":""}"#);
+                    }
+                    if request.method == "GET" {
+                        return if visible.load(Ordering::SeqCst) {
+                            Response::new(200, r#"{"Id":"pending-id","Name":"pending"}"#)
+                        } else {
+                            Response::new(404, r#"{"message":"not yet created"}"#)
+                        };
+                    }
+                    Response::new(204, "")
                 }
-                if request.path.ends_with("/networks/create") {
-                    creating.notify_one();
-                    publish.notified().await;
-                    return Response::new(201, r#"{"Id":"pending-id","Warning":""}"#);
-                }
-                if request.method == "GET" {
-                    return Response::new(200, r#"{"Id":"pending-id","Name":"pending"}"#);
-                }
-                Response::new(204, "")
             }
-        }
-    })
-    .await;
-    let owner = tokio::spawn({
-        let client = docker.client.clone();
-        async move { NetworkLease::acquire("pending", client).await }
-    });
-    creating.notified().await;
-    let mut borrower = Box::pin(NetworkLease::managed("pending", docker.client.clone()));
-    let early = tokio::time::timeout(Duration::from_millis(100), &mut borrower).await;
-    publish.notify_one();
-    let owner = owner.await.unwrap().unwrap().unwrap();
-    assert!(early.is_err(), "lookup must wait for publication");
-    let borrower = borrower
-        .await
-        .unwrap()
-        .expect("published ownership must be shared");
-    owner.release().await.unwrap();
-    borrower.release().await.unwrap();
+        })
+        .await;
+        let owner = tokio::spawn({
+            let client = docker.client.clone();
+            async move { NetworkLease::acquire("pending", client).await }
+        });
+        creating.notified().await;
+        let mut borrower = Box::pin(NetworkLease::managed(selector, docker.client.clone()));
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut borrower).await;
+        publish.notify_one();
+        let owner = owner.await.unwrap().unwrap().unwrap();
+        assert!(early.is_err(), "lookup must wait for publication");
+        let borrower = borrower
+            .await
+            .unwrap()
+            .expect("published ownership must be shared");
+        owner.release().await.unwrap();
+        borrower.release().await.unwrap();
+    }
 }

@@ -96,11 +96,10 @@ attempt to finish. Unrelated networks proceed independently.
 A primary attachment overridden by `with_host_config_modifier` is not created or
 retained by the application. If the replacement network is already managed by
 this library, the application shares its ownership; an external replacement stays
-externally owned. Known selectors are resolved through Docker so that a network
-name cannot accidentally borrow ownership through an ID prefix. A sidecar retains
-its own network attachments independently.
-Selectors matching the local cache require network inspection permission,
-including prefixes that Docker ultimately resolves to externally owned networks.
+externally owned. Modifier-selected networks are inspected to resolve their
+actual Docker identity before sharing managed ownership. This requires network
+inspection permission even for externally owned networks. A sidecar retains its
+own network attachments independently.
 
 For `host-port-exposure`, the SSH sidecar uses the first configured network; the
 application can have additional attachments. The existing restrictions on host
@@ -113,9 +112,8 @@ restarting or returning a matched container, the library also checks that it is 
 every effective named attachment and has its explicitly requested aliases. An
 attachment replaced by a host-config modifier is not required; an additional
 primary network chosen by that modifier is checked by name or Docker network ID.
-If the selector is neither a reported endpoint name nor its full ID, the library
-asks Docker to resolve it. This requires permission to inspect that network,
-including when it is externally owned.
+Ownership lookup also inspects effective networks, including externally owned
+ones, so reuse requires permission to inspect them.
 Extra networks and aliases are allowed. Missing networks or aliases produce
 `ClientError::NetworkReuse`; the library neither reconnects nor replaces the
 existing container. Remove it or choose a different reuse identity to change

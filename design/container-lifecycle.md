@@ -98,14 +98,12 @@ runtime or worker thread is added.
 
 Unrelated networks and containers have independent operation locks. No global
 mutex spans Docker I/O, test execution, or log delivery. Endpoint identity is
-fixed when the client connects. Known managed selectors are checked against
-Docker's resolved ID; unknown external selectors are passed through. Inspection
-of managed networks requires the corresponding Docker API permission. Reuse
-verification also resolves modifier selectors that do not match an attached
-endpoint name or full ID through Docker, even for externally owned networks.
-Modifier and reuse ownership lookups resolve the selector before taking a network
-gate. Only Docker's returned ID or exact name selects that gate; a local prefix
-match is a hint, so it cannot serialize an unrelated network's operations.
+fixed when the client connects. Modifier and reuse ownership lookups inspect
+Docker's resolved network ID, including for externally owned networks; they
+require the corresponding Docker API permission. Exact local names wait for
+their name gate before inspection, including pending creation. ID and prefix
+selectors are inspected first; only Docker's returned ID or exact name selects
+their gate, avoiding contention through unrelated ID prefixes.
 
 ## Optional watchdog
 
