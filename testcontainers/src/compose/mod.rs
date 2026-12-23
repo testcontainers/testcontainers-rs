@@ -371,7 +371,7 @@ impl DockerCompose {
         self
     }
 
-    /// Remove images when dropping the docker compose or not
+    /// Remove all images used by the services when dropping the docker compose or not (kept by default)
     pub fn with_remove_images(&mut self, remove_images: bool) -> &mut Self {
         self.remove_images = remove_images;
         self
@@ -604,7 +604,10 @@ impl From<&ContainerisedComposeOptions> for AutoComposeOptions {
 mod tests {
     use std::path::PathBuf;
 
+    use bollard::{errors::Error as BollardError, query_parameters::InspectImageOptions};
+
     use super::*;
+    use crate::{runners::AsyncBuilder, GenericBuildableImage};
 
     #[tokio::test]
     async fn test_local_docker_compose() -> anyhow::Result<()> {
@@ -781,5 +784,83 @@ mod tests {
         compose.down().await?;
 
         Ok(())
+    }
+
+    async fn test_compose_remove_images(
+        compose: DockerCompose,
+        image_name: &str,
+    ) -> anyhow::Result<()> {
+        // `down` removes the image, so build one that no other test shares
+        let _ = GenericBuildableImage::new(image_name, "test")
+            .with_dockerfile_string(format!(
+                "FROM testcontainers/helloworld:1.3.0\nLABEL name={image_name}"
+            ))
+            .build_image()
+            .await?;
+        let image = format!("{image_name}:test");
+        let docker = crate::core::client::docker_client_instance().await?;
+        docker
+            .inspect_image(&image, None::<InspectImageOptions>)
+            .await?;
+
+        let mut compose = compose.with_env("TEST_IMAGE", &image);
+        compose.with_remove_images(true);
+        compose.up().await?;
+
+        let hello = compose.service("hello").expect("hello should exist");
+        let container_id = hello.id().to_string();
+
+        compose.down().await?;
+
+        assert!(
+            matches!(
+                docker.inspect_container(&container_id, None).await,
+                Err(BollardError::DockerResponseServerError {
+                    status_code: 404,
+                    ..
+                })
+            ),
+            "container should be removed"
+        );
+        assert!(
+            matches!(
+                docker
+                    .inspect_image(&image, None::<InspectImageOptions>)
+                    .await,
+                Err(BollardError::DockerResponseServerError {
+                    status_code: 404,
+                    ..
+                })
+            ),
+            "image should be removed"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_local_client_remove_images() -> anyhow::Result<()> {
+        let _ = pretty_env_logger::try_init();
+
+        let path = PathBuf::from(format!(
+            "{}/tests/test-compose-remove-images.yml",
+            env!("CARGO_MANIFEST_DIR")
+        ));
+        let compose = DockerCompose::with_local_client(&[path.as_path()]);
+
+        test_compose_remove_images(compose, "hello-tc-compose-rmi-local").await
+    }
+
+    #[tokio::test]
+    async fn test_containerised_client_remove_images() -> anyhow::Result<()> {
+        let _ = pretty_env_logger::try_init();
+
+        let path = PathBuf::from(format!(
+            "{}/tests/test-compose-remove-images.yml",
+            env!("CARGO_MANIFEST_DIR")
+        ));
+        let compose = DockerCompose::with_containerised_client(&[path.as_path()]).await?;
+
+        test_compose_remove_images(compose, "hello-tc-compose-rmi-containerised").await
     }
 }

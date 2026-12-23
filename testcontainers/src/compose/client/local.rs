@@ -94,7 +94,7 @@ impl ComposeInterface for LocalComposeCli {
             cmd.arg("--volumes");
         }
         if command.rmi {
-            cmd.arg("--rmi");
+            cmd.arg("--rmi").arg("all");
         }
 
         let output = cmd

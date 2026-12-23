@@ -106,6 +106,7 @@ impl ComposeInterface for ContainerisedComposeCli {
         }
         if command.rmi {
             cmd.push("--rmi".to_string());
+            cmd.push("all".to_string());
         }
 
         let exec = ExecCommand::new(cmd).with_cmd_ready_condition(CmdWaitFor::exit_code(0));
