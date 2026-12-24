@@ -13,6 +13,11 @@ pub(crate) struct LocalComposeCli {
 
 impl LocalComposeCli {
     pub(super) fn new(compose_files: Vec<PathBuf>) -> Self {
+        // `docker compose` runs in `working_dir`, so relative paths would be resolved against it
+        let compose_files: Vec<_> = compose_files
+            .into_iter()
+            .map(|path| std::path::absolute(&path).unwrap_or(path))
+            .collect();
         let working_dir = Self::extract_current_dir(&compose_files).to_path_buf();
 
         Self {
@@ -112,6 +117,35 @@ impl ComposeInterface for LocalComposeCli {
                 )),
             ));
         }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_compose_files_are_resolved_against_current_dir() -> anyhow::Result<()> {
+        let current_dir = std::env::current_dir()?;
+
+        let bare = LocalComposeCli::new(vec!["docker-compose.yml".into()]);
+        assert_eq!(bare.working_dir, current_dir);
+        assert_eq!(bare.compose_files, [current_dir.join("docker-compose.yml")]);
+
+        let nested = LocalComposeCli::new(vec![
+            "tests/docker-compose.yml".into(),
+            "docker-compose.test.yml".into(),
+        ]);
+        assert_eq!(nested.working_dir, current_dir.join("tests"));
+        assert_eq!(
+            nested.compose_files,
+            [
+                current_dir.join("tests/docker-compose.yml"),
+                current_dir.join("docker-compose.test.yml"),
+            ]
+        );
 
         Ok(())
     }
