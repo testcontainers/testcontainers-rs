@@ -383,7 +383,7 @@ By default, volumes are removed on cleanup but images are not. Adjust based on y
 // Keep volumes for debugging or to reuse data across test runs
 compose.with_remove_volumes(false);
 
-// Remove images to save disk space
+// Remove all images used by the services to save disk space
 compose.with_remove_images(true);
 ```
 

@@ -1,0 +1,5 @@
+services:
+  hello:
+    image: ${TEST_IMAGE}
+    ports:
+      - "8080"
