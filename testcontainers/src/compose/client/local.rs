@@ -14,11 +14,19 @@ pub(crate) struct LocalComposeCli {
 impl LocalComposeCli {
     pub(super) fn new(compose_files: Vec<PathBuf>) -> Self {
         // `docker compose` runs in the directory of the first file, so when that path is relative,
-        // the paths have to be resolved before the working directory changes
+        // the paths have to be resolved before the working directory changes. A later path that is not
+        // a local file is left to compose: it can be a remote reference (`oci://`, git)
         let compose_files = if compose_files.first().is_some_and(|path| path.is_relative()) {
             compose_files
                 .into_iter()
-                .map(|path| std::path::absolute(&path).unwrap_or(path))
+                .enumerate()
+                .map(|(i, path)| {
+                    if i == 0 || path.exists() {
+                        std::path::absolute(&path).unwrap_or(path)
+                    } else {
+                        path
+                    }
+                })
                 .collect()
         } else {
             compose_files
@@ -141,14 +149,14 @@ mod tests {
 
         let nested = LocalComposeCli::new(vec![
             "tests/docker-compose.yml".into(),
-            "docker-compose.test.yml".into(),
+            "tests/test-compose.yml".into(),
         ]);
         assert_eq!(nested.working_dir, current_dir.join("tests"));
         assert_eq!(
             nested.compose_files,
             [
                 current_dir.join("tests/docker-compose.yml"),
-                current_dir.join("docker-compose.test.yml"),
+                current_dir.join("tests/test-compose.yml"),
             ]
         );
 
@@ -161,6 +169,25 @@ mod tests {
         let files = vec![absolute, "docker-compose.test.yml".into()];
 
         assert_eq!(LocalComposeCli::new(files.clone()).compose_files, files);
+
+        Ok(())
+    }
+
+    #[test]
+    fn remote_reference_after_a_relative_compose_file_is_kept() -> anyhow::Result<()> {
+        let compose_files = LocalComposeCli::new(vec![
+            "./docker-compose.yml".into(),
+            "oci://localhost:5000/team/stack:latest".into(),
+        ])
+        .compose_files;
+
+        assert_eq!(
+            compose_files,
+            [
+                std::env::current_dir()?.join("docker-compose.yml"),
+                "oci://localhost:5000/team/stack:latest".into(),
+            ]
+        );
 
         Ok(())
     }
