@@ -749,6 +749,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_local_client_mode_with_relative_path() -> anyhow::Result<()> {
+        let _ = pretty_env_logger::try_init();
+
+        let compose = DockerCompose::with_local_client(&["tests/test-compose.yml"]);
+
+        test_compose_client(compose, "local with relative path").await
+    }
+
+    #[tokio::test]
     async fn test_containerised_client_mode() -> anyhow::Result<()> {
         let _ = pretty_env_logger::try_init();
 
